@@ -3469,10 +3469,9 @@ class FidelityGateway:
             and bool(context["settings"].get("page_references"))
         )
         if bound_page:
-            if len(original_sources) != 1:
-                raise ValueError("A bound main-image page must have one source photo")
             # Whole-suite planning instructions describe different pages. The
-            # authorized prompt and single attached source define this review.
+            # provider already checked the original binding. Attached crops and
+            # pixel-proof panels are additional evidence from that same source.
             context = {
                 **context,
                 "settings": {
@@ -3539,7 +3538,8 @@ class FidelityGateway:
                 "show all products in every module. "
                 + (
                     "Inspect the one standalone page and its exact approved copy. "
-                    "Use only its attached product photo as visual authority. "
+                    "Use its approved photo as visual authority. Crops and "
+                    "pixel-proof panels are evidence from the same photo. "
                     if bound_page
                     else "Inspect both approved modules, their exact copy "
                     "and the clean pair seam. "

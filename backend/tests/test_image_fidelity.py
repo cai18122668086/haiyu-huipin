@@ -515,11 +515,12 @@ def test_bound_main_image_reviews_only_one_page_and_its_source():
             "instruction": "Show an unrelated angle on another page",
         },
     }
+    evidence = replace(item.sources[0], asset_id="derived-source-evidence", source_role="product_detail")
 
     async def audit():
         response = await gateway.edit(item)
         return await ScopedFidelity(gateway, None, None)._review(
-            item, context, item.sources, preparation(), [], response
+            item, context, (*item.sources, evidence), preparation(), [], response
         )
 
     result = asyncio.run(audit())
@@ -529,7 +530,9 @@ def test_bound_main_image_reviews_only_one_page_and_its_source():
     assert "unrelated angle" not in planner_request.system_prompt
     assert "clean pair seam" not in review_context["instruction"]
     assert review_context["generation_contract"] == item.prompt
-    assert [source.asset_id for source in planner_request.sources] == ["product", "candidate"]
+    assert [source.asset_id for source in planner_request.sources] == [
+        "product", "derived-source-evidence", "candidate"
+    ]
     assert result.error_code == "IMAGE_FIDELITY_REJECTED"
 
 
