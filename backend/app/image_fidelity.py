@@ -3464,6 +3464,28 @@ class FidelityGateway:
     ) -> Any:
         from .xinghe_agent import SourceImage
 
+        bound_page = (
+            context["job_type"] == "domestic_main_image"
+            and bool(context["settings"].get("page_references"))
+        )
+        if bound_page:
+            if len(original_sources) != 1:
+                raise ValueError("A bound main-image page must have one source photo")
+            # Whole-suite planning instructions describe different pages. The
+            # authorized prompt and single attached source define this review.
+            context = {
+                **context,
+                "settings": {
+                    **context["settings"],
+                    "instruction": (
+                        "Review this standalone square against its one approved "
+                        "photo and the supplied generation contract for this page. "
+                        "Preserve the actual subject, visible parts, colors, artwork "
+                        "and physical lettering. Check the requested changes and "
+                        "authorized copy for this page alone."
+                    ),
+                },
+            }
         candidate = result.artifact
         review_source = SourceImage(
             "candidate",
@@ -3514,9 +3536,15 @@ class FidelityGateway:
                 "determines "
                 "which permitted source products appear in each panel. The "
                 "source selection is the authority pool, not a requirement to "
-                "show all products in every module. Inspect both approved "
-                "modules, their exact copy and the clean pair seam. "
-                "An explicitly approved macro module must show its requested "
+                "show all products in every module. "
+                + (
+                    "Inspect the one standalone page and its exact approved copy. "
+                    "Use only its attached product photo as visual authority. "
+                    if bound_page
+                    else "Inspect both approved modules, their exact copy "
+                    "and the clean pair seam. "
+                )
+                + "An explicitly approved macro module must show its requested "
                 "original connection/detail crop, rather than a tiny whole "
                 "product. Only that approved macro framing may omit the "
                 "rest of the object; hero/full-product views still require "

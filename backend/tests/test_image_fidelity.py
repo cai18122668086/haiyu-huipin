@@ -504,6 +504,35 @@ def request(gateway):
     )
 
 
+def test_bound_main_image_reviews_only_one_page_and_its_source():
+    gateway = Gateway()
+    item = request(gateway)
+    context = {
+        "job_type": "domestic_main_image",
+        "settings": {
+            "main_image_speed": "native_fast",
+            "page_references": [{"photo_index": 1}],
+            "instruction": "Show an unrelated angle on another page",
+        },
+    }
+
+    async def audit():
+        response = await gateway.edit(item)
+        return await ScopedFidelity(gateway, None, None)._review(
+            item, context, item.sources, preparation(), [], response
+        )
+
+    result = asyncio.run(audit())
+    planner_request = gateway.plans[0]
+    review_context = json.loads(planner_request.product_information[0])
+    assert "this standalone square" in planner_request.system_prompt
+    assert "unrelated angle" not in planner_request.system_prompt
+    assert "clean pair seam" not in review_context["instruction"]
+    assert review_context["generation_contract"] == item.prompt
+    assert [source.asset_id for source in planner_request.sources] == ["product", "candidate"]
+    assert result.error_code == "IMAGE_FIDELITY_REJECTED"
+
+
 @pytest.mark.parametrize(
     "error,repeats,expected_calls",
     [
