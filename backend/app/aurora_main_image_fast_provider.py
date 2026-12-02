@@ -17,6 +17,7 @@ from PIL import Image
 from sqlalchemy import select
 
 from .aurora_main_image_planner import PAGE_ROLES
+from .aurora_main_image_native_fast import page_reference
 from .errors import ApiError
 from .models import JobAttemptRecord, JobItemRecord, JobPlanRecord, JobRecord, utc_now
 from .new_detail_skill_provider import BundledSkillManifestValidator
@@ -64,6 +65,15 @@ def image_prompt(plan: dict[str, Any], page: dict[str, Any]) -> str:
     if not isinstance(prompt, str) or not prompt.strip():
         raise ApiError(
             409, "FAST_MAIN_IMAGE_PLAN_CHANGED", "原生快速主图提示词不完整。"
+        )
+    reference = page.get("dispatch_reference")
+    if reference:
+        return (
+            "本页商品保真约束（优先于下方多图说明）：唯一附图就是本页商品来源。"
+            "只保留附图实际可见的角度、姿态、部件和实物字样；"
+            "不补画其他角度的结构或文字，不增加人物、手、安装或佩戴动作。"
+            "需要交代场景时，使用独立背景或商品外文案。"
+            f"本页应展示的可见证据：{reference['visible_evidence']}\n\n{prompt}"
         )
     return prompt
 
@@ -164,6 +174,9 @@ class FastMainImageProvider:
                     )
                 for page in plan["pages"]:
                     source_ids = page.get("source_asset_ids")
+                    reference = page_reference(
+                        job.configuration["settings"], plan["product_asset_ids"], page["page_index"]
+                    )
                     if (
                         not isinstance(page.get("prompt"), str)
                         or not page["prompt"].strip()
@@ -172,6 +185,8 @@ class FastMainImageProvider:
                         or any(not isinstance(key, str) for key in source_ids)
                         or len(set(source_ids)) != len(source_ids)
                         or not set(source_ids).issubset(plan["product_asset_ids"])
+                        or page.get("dispatch_reference") != reference
+                        or (reference is not None and reference["asset_id"] not in source_ids)
                     ):
                         raise ApiError(
                             409,
@@ -380,7 +395,8 @@ class FastMainImageProvider:
         try:
             plan, page, records = self._load(request)
             sources = []
-            source_ids = page["source_asset_ids"]
+            reference = page.get("dispatch_reference")
+            source_ids = [reference["asset_id"]] if reference else page["source_asset_ids"]
             for key in source_ids:
                 record = records[key]
                 data = await self.storage.read_bytes(record[3])

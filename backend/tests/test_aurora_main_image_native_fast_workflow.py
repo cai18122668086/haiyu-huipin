@@ -64,7 +64,7 @@ class NativeGateway(SyntheticSuiteGateway):
         )
 
 
-def create(client, tmp_path, *, auto=True, gateway=None, concurrency=6):
+def create(client, tmp_path, *, auto=True, gateway=None, concurrency=6, page_references=None):
     gateway = gateway or NativeGateway()
     state = client.app.state
     state.settings.task_runner = "tengli"
@@ -78,25 +78,50 @@ def create(client, tmp_path, *, auto=True, gateway=None, concurrency=6):
         domestic_main_image_provider_enabled=True,
         aurora_work_root=tmp_path / "native-fast-main",
     )
-    asset = upload_asset(client)
+    assets = [upload_asset(client)]
+    if page_references is not None:
+        assets.append(upload_asset(client))
     response = client.post(
         BASE + "/jobs",
         headers=idem(),
         json={
             "type": "domestic_main_image",
             "intent": "submit",
-            "input": {"product_asset_ids": [asset["id"]]},
+            "input": {"product_asset_ids": [asset["id"] for asset in assets]},
             "configuration": {
                 "main_image_speed": "native_fast",
                 "product_name": "轻量随行杯",
                 "category": "保温杯",
                 "selling_points": ["杯盖防误开"],
                 "auto_start_after_plan": auto,
+                **({"page_references": page_references} if page_references else {}),
             },
         },
     )
     assert response.status_code == 202, response.text
     return response.json()["id"], gateway
+
+
+def test_native_fast_dispatches_only_the_approved_photo_per_page(client, tmp_path):
+    indices = [1, 2, 2, 1, 2, 1]
+    references = [
+        {"photo_index": index, "visible_evidence": f"第{page}屏可见的实物结构"}
+        for page, index in enumerate(indices, 1)
+    ]
+    job_id, gateway = create(client, tmp_path, page_references=references)
+    dispatch_pending(client)
+    current = assert_delivery(client, job_id)
+    assert current["configuration"]["settings"]["page_references"] == references
+    plan = assert_native_closure(client, job_id)
+    ids = plan["product_asset_ids"]
+    assert len(ids) == 2 and ids[0] != ids[1]
+    assert [source.asset_id for source in gateway.planner_calls[0].sources] == ids
+    assert len(gateway.image_calls) == 6
+    for request in gateway.image_calls:
+        offset = request.page_number - 1
+        assert [source.asset_id for source in request.sources] == [ids[indices[offset] - 1]]
+        assert references[offset]["visible_evidence"] in request.prompt
+        assert request.prompt.endswith(plan["pages"][offset]["prompt"])
 
 
 def private_plan(client, job_id):
