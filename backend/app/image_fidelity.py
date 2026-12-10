@@ -37,6 +37,7 @@ from .models import (
 )
 from .provider import ProviderArtifact, ProviderOutcome
 from .provider_diagnostics import (
+    MODEL_PRINT_JOB_TYPES,
     PREPARATION_FAILED,
     PREPARATION_FAILED_MESSAGE,
     PRINT_UNREADABLE,
@@ -83,6 +84,26 @@ PHYSICAL_REVIEW_POLICY = (
 )
 DETAIL_REVIEW_VERSION = "garment-pose-review-v2"
 GARMENT_REVIEW_VERSION = "garment-count-review-v1"
+REPLICA_CLAIMS_REVIEW_VERSION = "replica-claims-review-v2"
+REPLICA_CLAIMS_REVIEW_POLICY = (
+    "Read every seller-facing headline, badge, icon caption and footer in the "
+    "actual candidate. List each distinct factual product claim in "
+    "marketing_claims. For each claim, cite the exact feature directly visible "
+    "in a product-authority photo or the corresponding seller-supplied fact "
+    "in the ORIGINAL USER REQUIREMENT. For seller_fact, set evidence to "
+    "a verbatim contiguous quote from that requirement, without quotation "
+    "marks or explanation. If neither source supports the full claim, "
+    "mark its authority unsupported. A style reference, generated plan, "
+    "output illustration or decorative prop never substantiates a claim. "
+    "A pictured bag exterior alone does not prove water repellence, capacity, "
+    "hidden pockets or included accessories. Physical product print and "
+    "generic mood or scene labels are not factual product claims. Return an "
+    "empty list only when the candidate has no factual marketing claims."
+    " For an APPROVED EXTERIOR FALLBACK, evaluate the product placement and "
+    "crop against the approved visual_plan. The benchmark's missing view "
+    "and framing no longer apply. Still check visible product details and "
+    "the compatible graphic style."
+)
 GARMENT_REVIEW_POLICY = (
     "GARMENT COUNT REVIEW V1. When editing or wearing a referenced garment, "
     "explicitly count every visible button/fastener on the original garment "
@@ -304,6 +325,7 @@ def response_schema(
     selection: dict[str, Any] | None = None,
     *,
     print_geometry: bool = False,
+    audit_replica_claims: bool = False,
 ) -> dict[str, Any]:
     text = {"type": "string", "minLength": 1}
     properties: dict[str, Any]
@@ -464,6 +486,22 @@ def response_schema(
             "unresolved": {"type": "array", "items": text},
             "observable_defects": {"type": "array", "items": text},
         }
+        if audit_replica_claims:
+            properties["marketing_claims"] = {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["claim", "authority", "evidence"],
+                    "properties": {
+                        "claim": text,
+                        "authority": {
+                            "enum": ["product_photo", "seller_fact", "unsupported"],
+                        },
+                        "evidence": text,
+                    },
+                },
+            }
     return {
         "type": "object",
         "additionalProperties": False,
@@ -580,12 +618,26 @@ def validate_preparation(
     return payload
 
 
-def validate_review(payload: object) -> tuple[bool, list[str]]:
-    Draft202012Validator(response_schema(REVIEW)).validate(payload)
+def validate_review(
+    payload: object, *, audit_replica_claims: bool = False, seller_facts: str = ""
+) -> tuple[bool, list[str]]:
+    Draft202012Validator(
+        response_schema(REVIEW, audit_replica_claims=audit_replica_claims)
+    ).validate(payload)
     assert isinstance(payload, dict)
     failed = [name for name in CHECKS if payload["checks"][name]["passed"] is not True]
     if payload["unresolved"] or payload["observable_defects"]:
         failed.append("unresolved_evidence")
+    if audit_replica_claims:
+        authority = " ".join(unicodedata.normalize("NFC", seller_facts).split())
+        for claim in payload["marketing_claims"]:
+            quoted = " ".join(unicodedata.normalize("NFC", claim["evidence"]).split())
+            if claim["authority"] == "unsupported" or (
+                claim["authority"] == "seller_fact"
+                and (not quoted or quoted not in authority)
+            ):
+                failed.append("unsupported_product_claims")
+                break
     return not failed, failed
 
 
@@ -629,6 +681,22 @@ def readback_matches(payload: object, preparation: dict[str, Any]) -> bool:
     region_ends = accumulate(len(group) for group in regions if group)
     run_ends = set(accumulate(len(words([run])) for run in observed))
     return all(end in run_ends for end in region_ends)
+
+
+def visual_print_preparation(preparation: dict[str, Any]) -> dict[str, Any]:
+    """Use the actual pixels as the authority for visual review."""
+    cleaned = {
+        key: value
+        for key, value in preparation.items()
+        if key != "literal_print_ledger"
+    }
+    for key in ("selected_regions", "source_inventory"):
+        if key in cleaned:
+            cleaned[key] = [
+                {**region, "visible_print": [], "print_regions": []}
+                for region in cleaned[key]
+            ]
+    return cleaned
 
 
 def verify_source_print(result: Any, preparation: dict[str, Any]) -> bool:
@@ -755,6 +823,13 @@ class FidelityGateway:
             getattr(self.wrapped, "image_fidelity_source_compositing_enabled", False)
         )
 
+    def _model_reads_source_print(self, context: dict[str, Any]) -> bool:
+        return (
+            not self._source_compositing_enabled
+            and not self._native_pair
+            and context["job_type"] in MODEL_PRINT_JOB_TYPES
+        )
+
     async def edit_native(self, request: Any, parent: Any, *, token: str) -> Any:
         """Bind an already-authorized signed child to its exact durable parent.
 
@@ -789,6 +864,13 @@ class FidelityGateway:
         ):
             raise ValueError("Native replica image parent binding changed")
         return await self._bound_parent(parent.idempotency_key).edit(request)
+
+    async def reconcile_fast_replica(self, request: Any, original_key: str) -> Any:
+        """Use the current lease with the original authorized wire request."""
+        bound = self._bound_parent(request.idempotency_key)
+        return await bound.edit(replace(
+            request, idempotency_key=original_key, reconcile_only=True
+        ))
 
     def _native_bound(self, request: Any, parent: Any, token: str) -> FidelityGateway:
         from .domestic_detail.generation import wire_idempotency_key
@@ -849,6 +931,7 @@ class FidelityGateway:
                     [str(settings.get("product_name") or ""), *[str(v) for v in facts]]
                 )
             replica_id = job.configuration.get("replica_session_id")
+            fast_replica = False
             if replica_id:
                 document = session.get(ReplicaDocumentRecord, replica_id)
                 if (
@@ -861,6 +944,7 @@ class FidelityGateway:
                     )
                 ):
                     raise ValueError("Confirmed replica source context changed")
+                fast_replica = document.payload.get("replica_speed") == "fast"
                 if not settings.get("instruction") and isinstance(
                     document.payload.get("facts"), str
                 ):
@@ -871,6 +955,7 @@ class FidelityGateway:
                 "job_type": job.type,
                 "item_key": item.item_key,
                 "settings": settings,
+                **({"fast_replica": True} if fast_replica else {}),
             }
 
     def _frozen(
@@ -966,6 +1051,8 @@ class FidelityGateway:
     ) -> Any:
         from .xinghe_agent import PlannerRequest
 
+        context = dict(context)
+        fast_replica = context.pop("fast_replica", False)
         return await self.wrapped.plan(
             PlannerRequest(
                 workspace_id=request.workspace_id,
@@ -1037,6 +1124,11 @@ class FidelityGateway:
                     + POLICY
                     + ("\n" + PHYSICAL_REVIEW_POLICY if profile == REVIEW else "")
                     + ("\n" + GARMENT_REVIEW_POLICY if profile == REVIEW else "")
+                    + (
+                        "\n" + REPLICA_CLAIMS_REVIEW_POLICY
+                        if profile == REVIEW and fast_replica
+                        else ""
+                    )
                     + "\nInspect attached pixels, not receipts. "
                     "Return the exact JSON schema. "
                     "Missing or uncertain evidence fails. Never guess physical text. "
@@ -1110,8 +1202,10 @@ class FidelityGateway:
                     source_pixels_enabled
                     and local_recolor_enabled(context, original_sources)
                 )
+                visual_print = self._model_reads_source_print(context)
                 offer_print_geometry = (
-                    context["job_type"] in FOCUSED_PRINT_JOB_TYPES
+                    not visual_print
+                    and context["job_type"] in FOCUSED_PRINT_JOB_TYPES
                     and not (
                         self._source_compositing_enabled
                         and source_pixels_enabled_for(context)
@@ -1155,6 +1249,7 @@ class FidelityGateway:
                             ],
                             "schema": preparation_schema,
                             "literal_print_geometry_required": require_print_geometry,
+                            "visual_print_only": visual_print,
                             "contract_feedback": preparation_feedback,
                             "original_user_instruction": context["settings"].get(
                                 "instruction", ""
@@ -1168,36 +1263,45 @@ class FidelityGateway:
                             "only source_issue=SOURCE_PRODUCT_UNCLEAR. Never guess "
                             "its boundaries. Give tight "
                             "complete-object boxes in normalized source-image "
-                            "coordinates. Read the original physical printing, "
-                            "not the style image's text. If unreadable, state "
-                            "UNREADABLE alone, never a prefixed/suffixed annotation, "
-                            "rather than inventing a transcription. "
-                            "identity describes observed color, shape and "
-                            "position, never a guessed character or animal "
-                            "name. visible_print contains actual photographed "
-                            "glyphs only, never a name inferred from the face. "
-                            "visible_print uses separate entries for each physical "
-                            "printed column or copyright line. Join vertical glyphs "
-                            "in their reading order; never combine a name, series "
-                            "column and copyright into one invented text run. "
-                            "When literal_print_geometry_required is true, map "
-                            "each COMPLETE printed surface, e.g. the entire "
-                            "colored tag with ALL columns and copyright, into "
-                            "one print_regions quad inside the product's source "
-                            "box, using exactly four coordinate pairs. If the "
-                            "schema offers optional print_regions, include them "
-                            "only for surfaces you can locate completely. "
-                            "Do not divide adjacent columns into overlapping "
-                            "crops. Every edge glyph must remain visible. "
-                            "Include every product's repeated printed surface. "
-                            "These regions supply "
-                            "pixels only to an independent OCR reader; no answers. "
+                            "coordinates. "
+                            + (
+                                "Return an empty visible_print array. Describe the "
+                                "observed product shape, parts and markings without "
+                                "transcribing characters or guessing unseen parts. "
+                                if visual_print else
+                                "Read the original physical printing, "
+                                "not the style image's text. If unreadable, state "
+                                "UNREADABLE alone, never an annotated value, "
+                                "rather than inventing a transcription. "
+                                "identity describes observed color, shape and "
+                                "position, never a guessed character or animal "
+                                "name. visible_print contains actual photographed "
+                                "glyphs only, never a name inferred from the face. "
+                                "visible_print uses separate entries for each physical "
+                                "printed column or copyright line. Join glyphs "
+                                "in their reading order; never combine a name, series "
+                                "column and copyright into one invented text run. "
+                                "When literal_print_geometry_required is true, map "
+                                "each COMPLETE printed surface, e.g. the entire "
+                                "colored tag with ALL columns and copyright, into "
+                                "one print_regions quad inside the product's source "
+                                "box, using exactly four coordinate pairs. If the "
+                                "schema offers optional print_regions, include them "
+                                "only for surfaces you can locate completely. "
+                                "Do not divide adjacent columns into overlapping "
+                                "crops. Every edge glyph must remain visible. "
+                                "Include every product's repeated printed surface. "
+                                "These regions supply "
+                                "pixels only to an independent OCR reader; no answers. "
+                            )
+                            + (
                             "When spatial_selection_constraint is present, "
                             "inventory ALL objects in the first product photo "
                             "as source_inventory, then select the requested "
                             "bottom/top/left/right count by "
                             "their actual positions. Bottom/下面 means LOWER rows, "
-                            "never the upper row or background subjects.",
+                            "never the upper row or background subjects."
+                            ),
                         },
                         suffix=f":source-{preparation_attempt}",
                     )
@@ -1205,12 +1309,13 @@ class FidelityGateway:
                     if plan.error_code:
                         if (
                             not preparation_attempt
-                            and plan.provider_request_id
+                            and (visual_print or plan.provider_request_id)
                             and (plan.error_code, plan.http_status)
                             in {
                                 ("PLANNER_RATE_LIMITED", 429),
                                 ("PLANNER_REQUEST_FAILED", 502),
                                 ("PLANNER_REQUEST_FAILED", 503),
+                                ("PLANNER_REQUEST_FAILED", 504),
                             }
                         ):
                             logger.warning(
@@ -1692,6 +1797,11 @@ class FidelityGateway:
                 and self._source_compositing_enabled
                 and (self._native_pair or source_pixels.enabled_for(context))
             )
+            model_reads_source_print = (
+                frozen.get("model_reads_source_print") is True
+                if frozen is not None
+                else self._model_reads_source_print(context)
+            )
             if frozen is not None:
                 pixel_recipe = frozen.get("pixel_recipe")
                 recolor_recipe = frozen.get("source_recolor_recipe")
@@ -1751,7 +1861,14 @@ class FidelityGateway:
                     selection if frozen is None else None,
                     allow_stored=True,
                 )
-                for index, region in enumerate(preparation["selected_regions"]):
+                if model_reads_source_print:
+                    # The original photo remains the authority. Do not supply a
+                    # possibly incorrect transcription as generation or review evidence.
+                    preparation = visual_print_preparation(preparation)
+                crop_regions = (
+                    () if model_reads_source_print else preparation["selected_regions"]
+                )
+                for index, region in enumerate(crop_regions):
                     if context["settings"].get("task_type") == "change_model":
                         # A duplicated full-person crop reinforces the very face
                         # being replaced. The full garment source stays attached.
@@ -2592,6 +2709,13 @@ class FidelityGateway:
                     )
                     + "\n"
                     + operation_policy(context)
+                    + (
+                        "\nUse the original photo directly for the full contour, "
+                        "accessories, artwork and physical print. Preserve the "
+                        "visible marks in place; never guess illegible text."
+                        if model_reads_source_print
+                        else ""
+                    )
                     + "\nSOURCE_SELECTION="
                     + json.dumps(
                         {
@@ -2706,6 +2830,7 @@ class FidelityGateway:
                         "source_recolor_recipe": recolor_recipe,
                         "prompt": prepared_prompt,
                         "use_original_references": use_original_references,
+                        "model_reads_source_print": model_reads_source_print,
                     },
                 )
             if frozen is not None:
@@ -3015,6 +3140,7 @@ class FidelityGateway:
             result,
             pixel_proof=pixel_proof,
             recolor_proof=recolor_proof,
+            model_reads_source_print=model_reads_source_print,
         )
 
     async def _source_layers(
@@ -3325,6 +3451,7 @@ class FidelityGateway:
             size,
         )
         context = self._context(image_request)
+        visual_print = self._model_reads_source_print(context)
         plans: list[Any] = []
         preparation = None
         # A legacy supplier cache is not an exemption from source selection or
@@ -3333,84 +3460,98 @@ class FidelityGateway:
         try:
             if any(hashlib.sha256(s.payload).hexdigest() != s.sha256 for s in sources):
                 raise ValueError("Cached review source hash changed")
-            ids = tuple(s.asset_id for s in sources if s.source_role in AUTHORITY_ROLES)
-            selection = selection_constraint(
-                str(context["settings"].get("instruction", ""))
-            )
-            if selection:
-                ids = ids[:1]
-            if not ids:
-                raise ValueError("Cached review lacks product authority")
-            plan = await self._plan(
-                image_request,
-                PREPARE,
-                sources,
-                {
-                    **context,
-                    "schema": response_schema(PREPARE, ids, selection),
-                    "original_user_instruction": context["settings"].get(
-                        "instruction", ""
-                    ),
-                    "spatial_selection_constraint": selection,
-                },
-                suffix=":cached",
-            )
-            plans.append(plan)
-            if plan.error_code:
-                raise ValueError("Cached source review unavailable")
-            preparation = validate_preparation(plan.payload, ids, selection)
-            from .xinghe_agent import SourceImage
+            if visual_print:
+                _, ids, selection, scope = self._selection_parameters(
+                    image_request, context
+                )
+                preparation = visual_print_preparation(await self._prepare_selection(
+                    image_request, context, sources, ids, selection, scope, plans,
+                ))
+            else:
+                ids = tuple(
+                    s.asset_id for s in sources if s.source_role in AUTHORITY_ROLES
+                )
+                selection = selection_constraint(
+                    str(context["settings"].get("instruction", ""))
+                )
+                if selection:
+                    ids = ids[:1]
+                if not ids:
+                    raise ValueError("Cached review lacks product authority")
+                plan = await self._plan(
+                    image_request,
+                    PREPARE,
+                    sources,
+                    {
+                        **context,
+                        "schema": response_schema(PREPARE, ids, selection),
+                        "original_user_instruction": context["settings"].get(
+                            "instruction", ""
+                        ),
+                        "spatial_selection_constraint": selection,
+                    },
+                    suffix=":cached",
+                )
+                plans.append(plan)
+                if plan.error_code:
+                    raise ValueError("Cached source review unavailable")
+                preparation = validate_preparation(plan.payload, ids, selection)
+                from .xinghe_agent import SourceImage
 
-            crops = []
-            for index, region in enumerate(preparation["selected_regions"]):
-                original = next(s for s in sources if s.asset_id == region["asset_id"])
-                with Image.open(BytesIO(original.payload)) as opened:
-                    x0, y0, x1, y1 = region["box"]
-                    crop = opened.crop(
-                        (
-                            math.floor(x0 * opened.width),
-                            math.floor(y0 * opened.height),
-                            math.ceil(x1 * opened.width),
-                            math.ceil(y1 * opened.height),
+                crops = []
+                for index, region in enumerate(preparation["selected_regions"]):
+                    original = next(
+                        s for s in sources if s.asset_id == region["asset_id"]
+                    )
+                    with Image.open(BytesIO(original.payload)) as opened:
+                        x0, y0, x1, y1 = region["box"]
+                        crop = opened.crop(
+                            (
+                                math.floor(x0 * opened.width),
+                                math.floor(y0 * opened.height),
+                                math.ceil(x1 * opened.width),
+                                math.ceil(y1 * opened.height),
+                            )
+                        )
+                        factor = min(4, max(1, 1024 // max(crop.size)))
+                        crop = crop.resize(
+                            (crop.width * factor, crop.height * factor),
+                            Image.Resampling.NEAREST,
+                        )
+                        output = BytesIO()
+                        crop.save(output, "PNG")
+                    payload = output.getvalue()
+                    crops.append(
+                        SourceImage(
+                            f"cached-source-{index}",
+                            image_request.group_key,
+                            "source-print.png",
+                            "image/png",
+                            hashlib.sha256(payload).hexdigest(),
+                            payload,
+                            source_role="product_detail",
                         )
                     )
-                    factor = min(4, max(1, 1024 // max(crop.size)))
-                    crop = crop.resize(
-                        (crop.width * factor, crop.height * factor),
-                        Image.Resampling.NEAREST,
-                    )
-                    output = BytesIO()
-                    crop.save(output, "PNG")
-                payload = output.getvalue()
-                crops.append(
-                    SourceImage(
-                        f"cached-source-{index}",
-                        image_request.group_key,
-                        "source-print.png",
-                        "image/png",
-                        hashlib.sha256(payload).hexdigest(),
-                        payload,
-                        source_role="product_detail",
-                    )
+                readback = await self._plan(
+                    image_request,
+                    READBACK,
+                    tuple(crops),
+                    {"schema": response_schema(READBACK)},
+                    suffix=":cached-source",
                 )
-            readback = await self._plan(
-                image_request,
-                READBACK,
-                tuple(crops),
-                {"schema": response_schema(READBACK)},
-                suffix=":cached-source",
-            )
-            plans.append(readback)
-            if (
-                readback.error_code
-                or not readback_matches(readback.payload, preparation)
-                or any("UNREADABLE" in t.upper() for t in readback.payload["text_runs"])
-            ):
-                raise ValueError("Cached source printing could not be verified")
-            preparation = {
-                **preparation,
-                "literal_print_ledger": readback.payload["text_runs"],
-            }
+                plans.append(readback)
+                if (
+                    readback.error_code
+                    or not readback_matches(readback.payload, preparation)
+                    or any(
+                        "UNREADABLE" in t.upper() for t in readback.payload["text_runs"]
+                    )
+                ):
+                    raise ValueError("Cached source printing could not be verified")
+                preparation = {
+                    **preparation,
+                    "literal_print_ledger": readback.payload["text_runs"],
+                }
         except Exception as exc:
             logger.warning(
                 "cached_image_source_review_failed job_id=%s reason=%s",
@@ -3458,6 +3599,7 @@ class FidelityGateway:
                 estimated_cost_micros=0,
                 artifact=artifact,
             ),
+            model_reads_source_print=visual_print,
         )
         return ProviderResult(
             outcome=result.outcome,
@@ -3485,6 +3627,7 @@ class FidelityGateway:
         *,
         pixel_proof: dict[str, Any] | None = None,
         recolor_proof: dict[str, Any] | None = None,
+        model_reads_source_print: bool = False,
     ) -> Any:
         from .xinghe_agent import SourceImage
 
@@ -3533,6 +3676,7 @@ class FidelityGateway:
                 "and full-canvas checks still apply."
             )
         feedback = None
+        audit_replica_claims = bool(context.get("fast_replica"))
         comparison_crops = any(
             source.source_role == "source_candidate_comparison"
             for source in original_sources
@@ -3551,7 +3695,9 @@ class FidelityGateway:
                 "source_recolor_proof": recolor_proof,
                 "contract_feedback": feedback,
                 "source_roles": [(s.asset_id, s.source_role) for s in original_sources],
-                "schema": response_schema(REVIEW),
+                "schema": response_schema(
+                    REVIEW, audit_replica_claims=audit_replica_claims
+                ),
                 "instruction": "Compare candidate against original authority, "
                 "including each selected design and exact visible physical text. "
                 + (
@@ -3596,6 +3742,14 @@ class FidelityGateway:
                 "extra products. Do not invent a changed transcription from "
                 "uncertain OCR when the actual source pixels were preserved.",
             }
+            if model_reads_source_print:
+                review_context["physical_print_inspection"] = (
+                    "Compare physical marks against the original photo directly. "
+                    "Inspect shape, position, and every legible character. "
+                    "Reject missing, altered, or invented marks. For fine print "
+                    "already illegible in the source, assess the visible marks "
+                    "without requiring a transcription of invisible characters."
+                )
             if comparison_crops:
                 review_context["comparison_crop_instruction"] = (
                     "These paired panels are aligned close-ups. The right panel shows "
@@ -3635,7 +3789,12 @@ class FidelityGateway:
                     suffix=f":{attempt + 1}"
                     + (":standalone-page-v2" if bound_page else "")
                     + (":comparison-crop-v2" if comparison_crops else "")
-                    + (f":{DETAIL_REVIEW_VERSION}" if views else ""),
+                    + (f":{DETAIL_REVIEW_VERSION}" if views else "")
+                    + (
+                        f":{REPLICA_CLAIMS_REVIEW_VERSION}"
+                        if audit_replica_claims
+                        else ""
+                    ),
                 )
             except Exception as exc:
                 logger.warning(
@@ -3649,7 +3808,11 @@ class FidelityGateway:
             try:
                 if review.error_code:
                     raise ValueError("Review unavailable")
-                accepted, failed = validate_review(review.payload)
+                accepted, failed = validate_review(
+                    review.payload,
+                    audit_replica_claims=audit_replica_claims,
+                    seller_facts=str(context["settings"].get("instruction") or ""),
+                )
                 if technical["server_technical_checks_passed"] is not True:
                     accepted = False
                     if "canvas" not in failed:
@@ -3807,6 +3970,10 @@ class FidelityGateway:
                 "accepted": accepted,
                 "failed_checks": failed,
                 "candidate_sha256": candidate.sha256,
+                **(
+                    {"source_print_review": "visual"}
+                    if model_reads_source_print else {}
+                ),
                 **print_receipt,
                 **({"detail_review_version": DETAIL_REVIEW_VERSION} if views else {}),
             },
@@ -3861,7 +4028,11 @@ class FidelityGateway:
                 outcome=ProviderOutcome.FAILED,
                 artifact=None,
                 error_code="IMAGE_FIDELITY_REJECTED",
-                error_message="生成图未通过商品图案、文字或服装保真验收，候选原图已保留。",
+                error_message=(
+                    "生成图包含缺少原图或用户事实依据的商品卖点，候选图已保留。"
+                    if "unsupported_product_claims" in failed
+                    else "生成图未通过商品图案、文字或服装保真验收，候选原图已保留。"
+                ),
                 retryable=False,
                 raw_usage=raw,
             )

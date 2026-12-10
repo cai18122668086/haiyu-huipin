@@ -2250,6 +2250,7 @@ async def retry_job(
         session, source, allow_replanning=payload.scope == RetryScope.FAILED
     )
     replica_document = None
+    held_replica_items: set[str] = set()
     free_replica_restart = (
         getattr(getattr(request, "state", None), "free_replica_restart_job_id", None)
         == source.id
@@ -2278,22 +2279,23 @@ async def retry_job(
             )
         from .replica_retry import reconciliation_error_codes
 
+        fast_replica = replica_document.payload.get("replica_speed") == "fast"
         unknown_codes = reconciliation_error_codes(replica_document.payload)
-        unknown = session.scalar(
-            select(JobItemRecord.id)
-            .where(
+        unknown = set(session.scalars(
+            select(JobItemRecord.id).where(
                 JobItemRecord.job_id == source.id,
                 JobItemRecord.error_code.in_(unknown_codes),
             )
-            .limit(1)
-        )
-        if (source.error_code in unknown_codes or unknown) and not free_replica_restart:
-            raise ApiError(
-                409,
-                "REPLICA_OUTCOME_RECONCILIATION_REQUIRED",
-                "原生图结果尚未核实，请先找回原任务，避免重复生成。",
-            )
-        if not free_replica_restart:
+        ))
+        if not free_replica_restart and (source.error_code in unknown_codes or unknown):
+            if not fast_replica or not unknown:
+                raise ApiError(
+                    409,
+                    "REPLICA_OUTCOME_RECONCILIATION_REQUIRED",
+                    "原生图结果尚未核实，请先找回原任务，避免重复生成。",
+                )
+            held_replica_items = unknown
+        if not free_replica_restart and not fast_replica:
             try:
                 await recover_outputs(
                     session, request.app.state.storage, replica_document, source
@@ -2304,7 +2306,18 @@ async def retry_job(
             update={"scope": RetryScope.FAILED, "item_ids": []}
         )
     enforce_active_job_limit(session, workspace.workspace_id)
-    selected = retry_item_ids(session, source, payload.scope, payload.item_ids)
+    selected = [
+        item_id for item_id in retry_item_ids(
+            session, source, payload.scope, payload.item_ids
+        )
+        if item_id not in held_replica_items
+    ]
+    if not selected and held_replica_items:
+        raise ApiError(
+            409,
+            "REPLICA_OUTCOME_RECONCILIATION_REQUIRED",
+            "原生图结果尚未核实，请先找回原任务，避免重复生成。",
+        )
     from .services import can_retry_complete_set_audit
 
     if not selected and not can_retry_complete_set_audit(
@@ -2334,7 +2347,9 @@ async def retry_job(
         bind_submission(retried, workspace.principal.user_id)
     session.add(retried)
     session.flush()
-    _copy_job_relations_for_retry(session, source, retried, selected)
+    _copy_job_relations_for_retry(
+        session, source, retried, selected, held_replica_items=held_replica_items,
+    )
     if replica_document is not None:
         values = dict(replica_document.payload)
         replica_document.status = "generating"
@@ -2473,6 +2488,26 @@ def clone_job(
         select(JobItemRecord).where(JobItemRecord.job_id == source.id)
     ).all()
     selected = [item.id for item in source_items]
+    if source.type == JobType.REFERENCE_REMIX.value and source.configuration.get(
+        "replica_session_id"
+    ):
+        from .replica_fast import SKILLS as FAST_REPLICA_SKILLS
+        from .replica_retry import reconciliation_error_codes
+
+        skill = source.configuration.get("settings", {}).get("reference_skill")
+        codes = reconciliation_error_codes({
+            "replica_speed": (
+                "fast" if skill in FAST_REPLICA_SKILLS.values() else "standard"
+            ),
+        })
+        if source.error_code in codes or any(
+            item.error_code in codes for item in source_items
+        ):
+            raise ApiError(
+                409,
+                "REPLICA_OUTCOME_RECONCILIATION_REQUIRED",
+                "原生图结果尚未核实，请先找回原任务，避免重复生成。",
+            )
     require_usable_retry_sources(source, source_items)
     from .aurora_main_image_fast import require_recoverable_plan
     from .aurora_main_image_fast import selected as fast_main
@@ -5132,6 +5167,8 @@ def _copy_job_relations_for_retry(
     source: JobRecord,
     target: JobRecord,
     selected: list[str],
+    *,
+    held_replica_items: set[str] | None = None,
 ) -> None:
     source_items = session.scalars(
         select(JobItemRecord)
@@ -5160,6 +5197,7 @@ def _copy_job_relations_for_retry(
         new_item_id = new_id("item")
         item_map[item.id] = new_item_id
         retry_this = item.id in selected
+        held = held_replica_items is not None and item.id in held_replica_items
         reused = not retry_this and item.status in {
             JobItemStatus.SUCCEEDED.value,
             JobItemStatus.REUSED.value,
@@ -5217,7 +5255,9 @@ def _copy_job_relations_for_retry(
                 item_key=item.item_key,
                 ordinal=item.ordinal,
                 status=(
-                    JobItemStatus.PENDING.value
+                    JobItemStatus.FAILED.value
+                    if held
+                    else JobItemStatus.PENDING.value
                     if retry_this
                     else (
                         JobItemStatus.REUSED.value
@@ -5227,15 +5267,20 @@ def _copy_job_relations_for_retry(
                 ),
                 stage=(
                     item.stage
-                    if item.error_code in SOURCE_UPLOAD_MESSAGES
+                    if held or item.error_code in SOURCE_UPLOAD_MESSAGES
                     else "retry"
                     if retry_this
                     else "reused"
                 ),
                 error_code=item.error_code
-                if item.error_code in SOURCE_UPLOAD_MESSAGES
+                if held or item.error_code in SOURCE_UPLOAD_MESSAGES
                 else None,
-                error_message=SOURCE_UPLOAD_MESSAGES.get(item.error_code or ""),
+                error_message=(
+                    item.error_message
+                    if held else SOURCE_UPLOAD_MESSAGES.get(item.error_code or "")
+                ),
+                error_details=item.error_details if held else None,
+                finished_at=item.finished_at if held else None,
                 quality=item.quality,
                 configuration=copied_configuration,
                 source_job_item_id=item.id,
@@ -5244,6 +5289,8 @@ def _copy_job_relations_for_retry(
         )
         if reused:
             target.succeeded_item_count += 1
+        if held:
+            target.failed_item_count += 1
     relations = session.scalars(
         select(JobAssetRecord).where(JobAssetRecord.job_id == source.id)
     ).all()

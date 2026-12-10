@@ -33,7 +33,6 @@ from .domain import AssetMediaKind, AssetOriginKind
 from .errors import ApiError
 from .everyinfra import fetch_product
 from .models import (
-    JobItemRecord,
     JobRecord,
     ReplicaDocumentRecord,
     WorkspaceRecord,
@@ -173,6 +172,7 @@ def _wire(row: ReplicaDocumentRecord) -> dict:
                 "_product_fetch_attempt",
                 "_fast_plan",
                 "_fast_analysis_receipt",
+                "_fast_product_evidence",
                 "_fast_invocations",
             }
         },
@@ -1982,33 +1982,6 @@ async def retry_image(
     jobs = list(values.get("job_ids", []))
     if job_id not in jobs:
         raise ApiError(404, "REPLICA_JOB_NOT_FOUND", "请从当前复刻结果选择图片。")
-    from .replica_retry import reconciliation_error_codes
-
-    unknown_codes = reconciliation_error_codes(values)
-    original = session.scalar(
-        select(JobRecord).where(
-            JobRecord.id == job_id, JobRecord.workspace_id == workspace.workspace_id
-        )
-    )
-    uncertain_item = session.scalar(
-        select(JobItemRecord.id)
-        .where(
-            JobItemRecord.job_id == job_id,
-            JobItemRecord.workspace_id == workspace.workspace_id,
-            JobItemRecord.error_code.in_(unknown_codes),
-        )
-        .limit(1)
-    )
-    if (
-        original is not None and original.error_code in unknown_codes
-    ) or uncertain_item:
-        # A replacement job still inherits the native invocation fence. It can
-        # neither reconcile the accepted task nor safely submit another image.
-        raise ApiError(
-            409,
-            "REPLICA_OUTCOME_RECONCILIATION_REQUIRED",
-            "原生图请求的结果尚未核实，请先查询并找回原任务；已停止重复提交，避免重复生成。",
-        )
     retried = await retry_job(
         job_id=job_id,
         payload=RetryRequest(scope=RetryScope.FAILED),

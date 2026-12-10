@@ -80,6 +80,37 @@ def test_all_true_cannot_override_unresolved_evidence(field):
     assert validate_review(value) == (False, ["unresolved_evidence"])
 
 
+def test_fast_replica_requires_and_checks_claim_evidence():
+    value = review()
+    with pytest.raises(ValidationError):
+        validate_review(value, audit_replica_claims=True)
+    value["marketing_claims"] = [{
+        "claim": "Visible front zip",
+        "authority": "product_photo",
+        "evidence": "Horizontal zipper on the front photo",
+    }]
+    assert validate_review(value, audit_replica_claims=True) == (True, [])
+    value["marketing_claims"].append({
+        "claim": "Water repellent",
+        "authority": "unsupported",
+        "evidence": "No treatment visible and no seller fact supports it",
+    })
+    assert validate_review(value, audit_replica_claims=True) == (
+        False, ["unsupported_product_claims"],
+    )
+    value["marketing_claims"][-1].update(
+        authority="seller_fact", evidence="Water-repellent Oxford fabric",
+    )
+    assert validate_review(value, audit_replica_claims=True) == (
+        False, ["unsupported_product_claims"],
+    )
+    assert validate_review(
+        value,
+        audit_replica_claims=True,
+        seller_facts="Material: Water-repellent Oxford fabric",
+    ) == (True, [])
+
+
 @pytest.mark.parametrize("transcription", ["モモソガ", "ちいかわ", "UNREADABLE"])
 def test_independent_literal_readback_rejects_wrong_or_unknown_print(transcription):
     assert readback_matches({"text_runs": [transcription]}, preparation()) is False
@@ -432,9 +463,11 @@ def test_source_print_check_uses_new_evidence_and_remains_fail_closed(
 
     class PrintGuard(ScopedFidelity):
         def _context(self, call):
-            return {"job_type": job_type, "settings": {"instruction": "换背景"}}
+            return {"job_type": job_type, "settings": {"instruction": "调整摄影灯光"}}
 
     class PrintGateway(Gateway):
+        image_fidelity_source_compositing_enabled = True
+
         async def plan(self, call):
             result = await super().plan(call)
             if call.planning_profile == PREPARE:
@@ -478,6 +511,65 @@ def test_source_print_check_uses_new_evidence_and_remains_fail_closed(
         assert metrics["image_fidelity"]["preparation_stage"] == "source_readback"
         assert metrics["image_fidelity"]["image_requests"] == 0
         assert metrics["image_fidelity"]["planning_requests"] == 3
+
+
+@pytest.mark.parametrize("job_type", [
+    "creative_image", "domestic_main_image", "reference_remix",
+])
+@pytest.mark.parametrize("print_matches", [True, False])
+def test_original_photo_reaches_model_before_visual_print_review(
+    job_type, print_matches,
+):
+    class VisualGuard(ScopedFidelity):
+        def _context(self, call):
+            return {
+                "job_type": job_type,
+                "settings": {
+                    "instruction": "换背景", "main_image_speed": "native_fast",
+                },
+            }
+
+    class VisualGateway(Gateway):
+        async def plan(self, call):
+            assert call.planning_profile != READBACK
+            result = await super().plan(call)
+            if call.planning_profile == PREPARE:
+                result.payload["selected_regions"][0]["visible_print"] = ["GUESSED"]
+                return result
+            contract = json.loads(call.product_information[0])
+            assert "every legible character" in contract["physical_print_inspection"]
+            assert "GUESSED" not in call.product_information[0]
+            checks = review()
+            checks["checks"]["physical_artwork_text"]["passed"] = print_matches
+            return replace(result, payload=checks)
+
+    gateway = VisualGateway()
+    if job_type == "domestic_main_image":
+        buf = BytesIO()
+        Image.new("RGB", (1024, 1024), "red").save(buf, "PNG")
+        data = buf.getvalue()
+        gateway.artifact = replace(
+            gateway.artifact, payload=data, width=1024, height=1024,
+            sha256=hashlib.sha256(data).hexdigest(),
+        )
+    guard = VisualGuard(gateway, None, None)
+    original = request(gateway)
+    result = asyncio.run(guard.edit(original))
+    assert [call.planning_profile for call in gateway.plans] == [PREPARE, REVIEW]
+    assert len(gateway.edits) == 1 and gateway.edits[0].sources == original.sources
+    assert "GUESSED" not in gateway.edits[0].prompt
+    assert guard.frozen["model_reads_source_print"] is True
+    assert result.error_code == (None if print_matches else "IMAGE_FIDELITY_REJECTED")
+    fidelity = result.raw_usage["metrics"]["image_fidelity"]
+    assert fidelity["source_print_review"] == "visual"
+
+    # The receipt, rather than the latest setting, defines reconciliation.
+    gateway.image_fidelity_source_compositing_enabled = True
+    asyncio.run(guard.edit(replace(original, reconcile_only=True)))
+    assert replace(gateway.edits[1], reconcile_only=False) == gateway.edits[0]
+    assert [call.planning_profile for call in gateway.plans] == [
+        PREPARE, REVIEW, REVIEW,
+    ]
 
 
 def request(gateway):
@@ -1100,7 +1192,12 @@ def test_model_rendering_is_default_even_with_source_pixel_tools_available(
     assert guard.frozen["pixel_recipe"] is None
     assert len(gateway.edits) == 1
     assert gateway.edits[0].sources == original.sources
-    assert [plan.planning_profile for plan in gateway.plans] == [PREPARE, READBACK]
+    expected_profiles = (
+        [PREPARE]
+        if job_type in {"creative_image", "reference_remix", "domestic_main_image"}
+        else [PREPARE, READBACK]
+    )
+    assert [plan.planning_profile for plan in gateway.plans] == expected_profiles
     assert "Requirement for another page" not in gateway.edits[0].prompt
 
 

@@ -1,4 +1,4 @@
-"""Bounded GET-only reconciliation of a v14 replica's original invocation."""
+"""Bounded GET-only reconciliation of an original replica invocation."""
 
 from typing import Any
 
@@ -19,6 +19,23 @@ def job_available(session: Any, job: Any) -> bool:
     if document is None or document.workspace_id != job.workspace_id:
         return False
     values = document.payload
+    if values.get("replica_speed") == "fast":
+        from .replica_exact_contracts import canonical_hash
+        from .replica_fast import SKILLS
+        from .replica_fast import VERSION as FAST_VERSION
+
+        plan = values.get("_fast_plan") or {}
+        settings = job.configuration.get("settings") or {}
+        return bool(
+            job.id in values.get("job_ids", [])
+            and plan.get("version") == FAST_VERSION
+            and plan.get("workspace_id") == job.workspace_id
+            and plan.get("document_id") == document.id
+            and settings.get("reference_skill") in SKILLS.values()
+            and settings["reference_skill"] == plan.get("skill_id")
+            and settings.get("replica_plan_hash") == values.get("plan_hash")
+            and canonical_hash(plan) == values.get("plan_hash")
+        )
     approved = values.get("native_snapshot", {})
     execution = (
         values.get("native_executions", {}).get(job.id, {}).get("snapshot", approved)

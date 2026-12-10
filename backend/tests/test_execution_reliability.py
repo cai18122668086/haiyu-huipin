@@ -163,6 +163,62 @@ def test_legacy_matte_failure_can_retry_from_the_same_photo(client):
         assert db.get(JobRecord, job_id).error_code == SUBJECT_UNCLEAR
 
 
+@pytest.mark.parametrize(
+    ("job_type", "image_requests", "retry_status"),
+    [("creative_image", 0, 201), ("creative_image", 1, 409), ("product_image", 0, 409)],
+)
+def test_only_pre_dispatch_legacy_readback_allows_retry_from_same_photo(
+    client, job_type, image_requests, retry_status,
+):
+    from app.provider_diagnostics import PREPARATION_FAILED, PRINT_UNREADABLE
+    from tests.test_api import upload_asset
+
+    asset = upload_asset(client)
+    url = f"/api/v1/workspaces/{WORKSPACE_ID}/jobs"
+    created = client.post(
+        url,
+        headers={"Idempotency-Key": str(uuid4())},
+        json={
+            "type": job_type,
+            "intent": "submit",
+            "input": {"product_asset_ids": [asset["id"]]},
+            "configuration": {
+                "instruction": "保留商品并更换背景",
+                "image_count": 1,
+                **(
+                    {"task_type": "change_background"}
+                    if job_type == "product_image" else {}
+                ),
+            },
+        },
+    )
+    assert created.status_code == 202, created.text
+    job_id = created.json()["id"]
+    with client.app.state.session_factory.begin() as db:
+        job = db.get(JobRecord, job_id)
+        item = db.scalar(select(JobItemRecord).where(JobItemRecord.job_id == job_id))
+        job.status = item.status = "failed"
+        job.finished_at = utc_now()
+        job.failed_item_count = 1
+        job.error_code = item.error_code = PRINT_UNREADABLE
+        job.error_details = item.error_details = {
+            "image_fidelity": {
+                "preparation_stage": "source_readback",
+                "image_requests": image_requests,
+            },
+        }
+    detail = client.get(f"{url}/{job_id}").json()
+    expected = PREPARATION_FAILED if retry_status == 201 else PRINT_UNREADABLE
+    assert detail["error_code"] == detail["items"][0]["error_code"] == expected
+    assert ("retry" in detail["allowed_actions"]) == (retry_status == 201)
+    retried = client.post(
+        f"{url}/{job_id}/retry",
+        headers={"Idempotency-Key": str(uuid4())},
+        json={"scope": "failed"},
+    )
+    assert retried.status_code == retry_status, retried.text
+
+
 def test_selected_retry_keeps_the_other_items_reupload_requirement(client):
     from app.provider_diagnostics import SUBJECT_UNCLEAR
     from tests.test_api import upload_asset

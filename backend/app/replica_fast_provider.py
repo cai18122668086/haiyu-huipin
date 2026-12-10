@@ -191,6 +191,33 @@ class FastReplicaProvider:
                         409, "FAST_REPLICA_SCOPE_INVALID", "已有图片归属无效。"
                     )
                 return old
+            original = None
+            previous_id = old.get("attempt_id")
+            origin_id = old.get("original_attempt_id") or previous_id
+            if (
+                old.get("state") in {"invoked", "unknown"}
+                and old.get("job_id") == job.id
+                and isinstance(previous_id, str)
+                and isinstance(origin_id, str)
+            ):
+                previous = session.get(JobAttemptRecord, previous_id)
+                original = session.get(JobAttemptRecord, origin_id)
+                if (
+                    previous is None or original is None
+                    or previous.status != "outcome_unknown"
+                    or original.status != "outcome_unknown"
+                    or previous.attempt_no >= attempt.attempt_no
+                    or original.attempt_no > previous.attempt_no
+                    or any(
+                        (row.workspace_id, row.job_id, row.job_item_id, row.operation)
+                        != (
+                            request.workspace_id, request.job_id,
+                            request.job_item_id, request.operation,
+                        )
+                        for row in (previous, original)
+                    )
+                ):
+                    original = None
             explicit_free_restart = (
                 job.configuration.get("_free_replica_restart_from")
                 == job.retry_of_job_id
@@ -200,6 +227,7 @@ class FastReplicaProvider:
             )
             if (
                 old
+                and original is None
                 and not explicit_free_restart
                 and (
                     old.get("state") != "rejected"
@@ -217,11 +245,17 @@ class FastReplicaProvider:
                 "attempt_id": request.attempt_id,
                 "plan_hash": canonical_hash(plan),
                 **({"previous_invocation": old} if explicit_free_restart else {}),
+                **(
+                    {"original_attempt_id": original.id} if original is not None else {}
+                ),
             }
             row.payload = {**row.payload, "_fast_invocations": receipts}
             row.updated_at = utc_now()
             session.commit()
-            return {}
+            return (
+                {"recovery_idempotency_key": original.provider_idempotency_key}
+                if original is not None else {}
+            )
 
     def _finish(
         self,
@@ -333,7 +367,7 @@ class FastReplicaProvider:
                     )
                 )
             cached = self._claim(document_id, plan, unit, request)
-            while cached:
+            while cached and "recovery_idempotency_key" not in cached:
                 data = await self.storage.read_bytes(cached["object_key"])
                 if hashlib.sha256(data).hexdigest() != cached["sha256"]:
                     raise ApiError(
@@ -369,31 +403,48 @@ class FastReplicaProvider:
                         },
                     )
             invoked = True
-            result = await self.gateway.edit(
-                ImageEditRequest(
-                    workspace_id=request.workspace_id,
-                    job_id=request.job_id,
-                    job_item_id=request.job_item_id,
-                    attempt_id=request.attempt_id,
-                    page_number=unit["screen_index"] + 1,
-                    group_key=unit["id"],
-                    sources=tuple(sources),
-                    prompt=image_prompt(plan, unit)
-                    + "\nIMAGE_BINDINGS="
-                    + json.dumps(
-                        [
-                            {"image": i + 1, "role": s.source_role}
-                            for i, s in enumerate(sources)
-                        ]
-                    ),
-                    quality="high",
-                    idempotency_key=request.idempotency_key,
-                    size=f"{unit['canvas'][0]}x{unit['canvas'][1]}",
-                    output_format="png",
-                    preserve_provider_artifact=True,
-                    single_dispatch=True,
-                )
+            image_request = ImageEditRequest(
+                workspace_id=request.workspace_id,
+                job_id=request.job_id,
+                job_item_id=request.job_item_id,
+                attempt_id=request.attempt_id,
+                page_number=unit["screen_index"] + 1,
+                group_key=unit["id"],
+                sources=tuple(sources),
+                prompt=image_prompt(plan, unit)
+                + "\nIMAGE_BINDINGS="
+                + json.dumps(
+                    [
+                        {
+                            "image": i + 1,
+                            "role": s.source_role,
+                            **(
+                                {"asset_id": s.asset_id}
+                                if "product_evidence" in unit else {}
+                            ),
+                        }
+                        for i, s in enumerate(sources)
+                    ]
+                ),
+                quality="high",
+                idempotency_key=request.idempotency_key,
+                size=f"{unit['canvas'][0]}x{unit['canvas'][1]}",
+                output_format="png",
+                preserve_provider_artifact=True,
+                single_dispatch=True,
             )
+            recovery_key = cached.get("recovery_idempotency_key")
+            if recovery_key:
+                recover = getattr(self.gateway, "reconcile_fast_replica", None)
+                result = (
+                    await recover(image_request, recovery_key)
+                    if callable(recover)
+                    else await self.gateway.edit(replace(
+                        image_request, idempotency_key=recovery_key, reconcile_only=True
+                    ))
+                )
+            else:
+                result = await self.gateway.edit(image_request)
             usage = {
                 **(result.normalized_usage or {}),
                 "network_requests": retained_request_count(result.raw_usage),
@@ -408,8 +459,14 @@ class FastReplicaProvider:
                 },
             }
             if result.outcome != ProviderOutcome.SUCCEEDED or result.artifact is None:
+                recovery = usage["metrics"].get("image_recovery", {})
+                resumable = (
+                    recovery.get("can_resume_original") is True
+                    and bool(result.provider_request_id)
+                )
                 unknown = (
-                    result.outcome == ProviderOutcome.OUTCOME_UNKNOWN
+                    bool(recovery_key)
+                    or result.outcome == ProviderOutcome.OUTCOME_UNKNOWN
                     or result.outcome == ProviderOutcome.SUCCEEDED
                     or result.error_code
                     in {"PROVIDER_OUTCOME_UNKNOWN", "IMAGE_RESULT_DOWNLOAD_UNCONFIRMED"}
@@ -443,6 +500,7 @@ class FastReplicaProvider:
                     else safe_text(result.error_message or "本屏生成未完成，可重试。"),
                     provider_request_id=result.provider_request_id,
                     raw_usage=usage,
+                    retryable=unknown and resumable,
                     usage_reported=bool(usage.get("reported")),
                     actual_cost_micros=result.actual_cost_micros,
                     estimated_cost_micros=result.estimated_cost_micros,

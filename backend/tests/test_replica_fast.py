@@ -43,6 +43,8 @@ def proposal(count=1, screens=1):
                                     "identity and differentiated visual proof"
                                 ),
                                 "visible_copy": ["真实商品"],
+                                "product_evidence": ["E01"],
+                                "reference_proof_visible": True,
                                 "forbidden_elements": (
                                     "No invented claims or source branding"
                                 ),
@@ -70,8 +72,15 @@ class Gateway(FakeXingheGateway):
 
     async def plan(self, request):
         self.plans.append(request)
+        payload = (
+            {"observations": [{
+                "photo_index": 1, "visible_feature": "Red front exterior",
+            }]}
+            if request.group_key == "fast-replica-product-evidence"
+            else deepcopy(self.raw)
+        )
         return SimpleNamespace(
-            payload=deepcopy(self.raw),
+            payload=payload,
             normalized_usage={"reported": True},
             actual_cost_micros=0,
             provider_request_id="plan-test",
@@ -177,10 +186,14 @@ def test_one_pass_split_parallel_delivery_and_original_isolation(
     gateway = Gateway(proposal(count=4))
     doc = create(client, gateway, method, count=4)
     assert doc["status"] == "awaiting_confirmation", doc
-    assert len(gateway.plans) == 1
-    assert gateway.plans[0].planning_profile == "replica_fast_suite"
+    assert len(gateway.plans) == 2
+    assert [p.planning_profile for p in gateway.plans] == [
+        "image_fidelity_prepare", "replica_fast_suite",
+    ]
+    assert {s.source_role for s in gateway.plans[0].sources} == {"product_reference"}
+    assert {s.source_role for s in gateway.plans[1].sources} == {"style_reference"}
     assert doc["payload"]["skill_id"] == SKILLS[method]
-    assert doc["payload"]["planning_rounds"] == 1
+    assert doc["payload"]["planning_rounds"] == 2
     assert (
         not {"_fast_plan", "_fast_analysis_receipt", "_fast_invocations"}
         & doc["payload"].keys()
@@ -191,7 +204,7 @@ def test_one_pass_split_parallel_delivery_and_original_isolation(
         (i["error_code"], i["error_message"])
         for i in client.get(f"/api/v1/workspaces/ws_test/jobs/{job_id}").json()["items"]
     ]
-    assert len(gateway.plans) == 1 and len(gateway.images) == 4
+    assert len(gateway.plans) == 2 and len(gateway.images) == 4
     assert gateway.maximum == 4
     assert all(
         r.single_dispatch and r.preserve_provider_artifact for r in gateway.images
@@ -242,7 +255,7 @@ def test_invalid_coverage_stops_before_image_submission_and_preserves_receipt(cl
     doc = create(client, gateway)
     assert doc["status"] == "failed"
     assert doc["payload"]["error_code"] == "FAST_REPLICA_PLAN_INVALID"
-    assert len(gateway.plans) == 1 and not gateway.images
+    assert len(gateway.plans) == 2 and not gateway.images
     with client.app.state.session_factory() as session:
         saved = session.get(ReplicaDocumentRecord, doc["id"])
         assert saved.payload["_fast_analysis_receipt"]["actual_cost_micros"] == 0
@@ -261,11 +274,46 @@ def test_failed_screen_retry_does_not_replan_or_regenerate_successes(client):
     assert response.status_code == 202, response.text
     replacement = response.json()["payload"]["job_ids"][0]
     assert execute(client, gateway, replacement) == "completed"
-    assert len(gateway.plans) == 1
+    assert len(gateway.plans) == 2
     # Initial screens execute concurrently; only the failed screen may be
     # submitted after the explicit retry, regardless of initial completion order.
     assert sorted(r.group_key for r in gateway.images[:2]) == ["F001", "F002"]
     assert [r.group_key for r in gateway.images[2:]] == ["F002"]
+
+
+@pytest.mark.parametrize("generic", [False, True])
+def test_eligible_fast_replica_screens_can_retry_without_resubmitting_held_items(
+    client, generic,
+):
+    class MixedGateway(Gateway):
+        async def edit(self, request):
+            if request.group_key == "F001":
+                self.images.append(request)
+                raise TimeoutError("The first page was already submitted")
+            return await super().edit(request)
+
+    gateway = MixedGateway(proposal(count=2), failure="F002")
+    doc = create(client, gateway, count=2)
+    original = confirm(client, doc)
+    assert execute(client, gateway, original) == "failed"
+    gateway.failure = None
+    response = client.post(
+        f"/api/v1/workspaces/ws_test/jobs/{original}/retry"
+        if generic else ROUTE + f"/sessions/{doc['id']}/jobs/{original}/retry",
+        headers={"Idempotency-Key": str(uuid4())},
+        json={"scope": "failed"} if generic else {"request_id": str(uuid4())},
+    )
+    assert response.status_code == (201 if generic else 202), response.text
+    replay = response.json()
+    replacement = replay["id"] if generic else replay["payload"]["job_ids"][0]
+    assert execute(client, gateway, replacement) == "partial"
+    assert [r.group_key for r in gateway.images[2:]] == ["F002"]
+    result = client.get(f"/api/v1/workspaces/ws_test/jobs/{replacement}").json()
+    held, succeeded = result["items"]
+    assert held["status"] == "failed"
+    assert held["error_code"] == "PROVIDER_OUTCOME_UNKNOWN"
+    assert succeeded["status"] == "succeeded"
+    assert "retry" not in result["allowed_actions"]
 
 
 def test_unknown_image_outcome_blocks_resubmission(client):
@@ -279,6 +327,112 @@ def test_unknown_image_outcome_blocks_resubmission(client):
     )
     assert response.status_code == 409, response.text
     assert len(gateway.images) == 1
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+def test_query_failure_recovers_only_the_original_replica_order(client, recovers):
+    class RecoveryGateway(Gateway):
+        async def edit(self, request):
+            if request.reconcile_only and recovers:
+                result = await super().edit(request)
+                return replace(result, provider_request_id='paid-once')
+            self.images.append(request)
+            return ImageCallResult(
+                outcome=ProviderOutcome.OUTCOME_UNKNOWN,
+                provider_request_id="paid-once",
+                raw_usage={"metrics": {"image_recovery": {
+                    "can_resume_original": True,
+                    "original_task_id": "paid-once",
+                }}},
+                normalized_usage={"reported": False},
+                api_latency_seconds=0.01,
+                actual_cost_micros=None,
+                error_code="IMAGE_TASK_QUERY_UNCONFIRMED",
+            )
+
+    gateway = RecoveryGateway(proposal())
+    doc = create(client, gateway)
+    job_id = confirm(client, doc)
+    assert execute(client, gateway, job_id) == ("completed" if recovers else "failed")
+    original, *recoveries = gateway.images
+    assert not original.reconcile_only
+    assert len(recoveries) == (1 if recovers else 2)
+    for resumed in recoveries:
+        assert resumed.reconcile_only and resumed.attempt_id != original.attempt_id
+        assert replace(
+            resumed, reconcile_only=False, attempt_id=original.attempt_id,
+        ) == original
+
+
+def test_replica_reconciliation_reuses_frozen_original_photo_request(client):
+    from app.image_fidelity import CHECKS, PREPARE, REVIEW, FidelityGateway
+    from app.xinghe_agent import PlannerCallResult
+
+    class OriginalGateway(Gateway):
+        def __init__(self):
+            super().__init__(proposal())
+            self.fidelity_plans = []
+
+        async def plan(self, request):
+            if request.group_key.startswith("fast-replica"):
+                return await super().plan(request)
+            self.fidelity_plans.append(request.planning_profile)
+            if request.planning_profile == PREPARE:
+                (source,) = request.sources
+                payload = {
+                    "selected_regions": [{
+                        "asset_id": source.asset_id,
+                        "box": [0.1, 0.1, 0.9, 0.9],
+                        "identity": "red exterior",
+                        "visible_print": [],
+                    }],
+                    "protected_attributes": ["red exterior"],
+                    "allowed_changes": ["background"],
+                    "selection_summary": "one red item",
+                }
+            else:
+                assert request.planning_profile == REVIEW
+                assert "replica-claims-review-v2" in request.idempotency_key
+                payload = {
+                    "checks": {
+                        name: {"passed": True, "evidence": "visible match"}
+                        for name in CHECKS
+                    },
+                    "unresolved": [],
+                    "observable_defects": [],
+                    "marketing_claims": [],
+                }
+            return PlannerCallResult(payload, "vision", {}, {"reported": True}, 0.1, 0)
+
+        async def edit(self, request):
+            if request.reconcile_only:
+                result = await super().edit(request)
+                return replace(result, provider_request_id="one-paid-task")
+            self.images.append(request)
+            return ImageCallResult(
+                outcome=ProviderOutcome.OUTCOME_UNKNOWN,
+                provider_request_id="one-paid-task",
+                raw_usage={"metrics": {"image_recovery": {
+                    "can_resume_original": True, "original_task_id": "one-paid-task",
+                }}},
+                normalized_usage={"reported": False},
+                api_latency_seconds=0.01,
+                actual_cost_micros=None,
+                error_code="IMAGE_TASK_QUERY_UNCONFIRMED",
+            )
+
+    upstream = OriginalGateway()
+    doc = create(client, upstream)
+    job_id = confirm(client, doc)
+    state = client.app.state
+    gateway = FidelityGateway(upstream, state.session_factory, state.storage)
+    assert execute(client, gateway, job_id) == "completed"
+    assert upstream.fidelity_plans == [PREPARE, REVIEW]
+    original, resumed = upstream.images
+    assert resumed.reconcile_only and original.attempt_id != resumed.attempt_id
+    assert replace(
+        resumed, reconcile_only=False, attempt_id=original.attempt_id,
+    ) == original
 
 
 @pytest.mark.parametrize("generic", [False, True])
@@ -358,7 +512,7 @@ def test_real_router_selects_fast_provider_without_extra_planning(client):
     )
     job_id = doc["payload"]["job_ids"][0]
     assert asyncio.run(coordinator.run(job_id)) == "completed"
-    assert len(gateway.plans) == len(gateway.images) == 1
+    assert len(gateway.plans) == 2 and len(gateway.images) == 1
     job = client.get(f"/api/v1/workspaces/ws_test/jobs/{job_id}").json()
     delivered = [
         asset for asset in job["assets"]
@@ -488,7 +642,7 @@ def test_previous_size_rejection_recovers_native_image_without_another_call(
     assert retried.status_code == 202, retried.text
     replacement = retried.json()["payload"]["job_ids"][0]
     assert execute(client, gateway, replacement) == "completed"
-    assert len(gateway.images) == len(gateway.plans) == 1
+    assert len(gateway.images) == 1 and len(gateway.plans) == 2
 
 
 def test_still_invalid_cached_canvas_regenerates_only_on_explicit_retry(client):
@@ -515,7 +669,7 @@ def test_still_invalid_cached_canvas_regenerates_only_on_explicit_retry(client):
     assert response.status_code == 202, response.text
     replacement = response.json()["payload"]["job_ids"][0]
     assert execute(client, gateway, replacement) == "completed"
-    assert len(gateway.images) == 2 and len(gateway.plans) == 1
+    assert len(gateway.images) == 2 and len(gateway.plans) == 2
 
 
 def test_generated_receipt_recovers_after_delivery_storage_failure(client, monkeypatch):
@@ -540,7 +694,7 @@ def test_generated_receipt_recovers_after_delivery_storage_failure(client, monke
     assert retried.status_code == 202, retried.text
     replacement = retried.json()["payload"]["job_ids"][0]
     assert execute(client, gateway, replacement) == "completed"
-    assert len(gateway.images) == len(gateway.plans) == 1
+    assert len(gateway.images) == 1 and len(gateway.plans) == 2
 
 
 def test_tampered_plan_and_direct_job_bypass_are_rejected(client):
@@ -601,7 +755,28 @@ def test_original_default_and_native_protocol_unchanged():
     assert sys.modules[historical.__module__].protocol_binding() == V15_BINDING
 
 
-@pytest.mark.parametrize("mutate", ["overlap", "duplicate", "out_of_bounds"])
+def test_unseen_benchmark_proof_cannot_enter_the_frozen_generation_prompt(client):
+    raw = proposal()
+    screen = raw["references"][0]["columns"][0]["screens"][0]
+    screen["reference_proof_visible"] = False
+    screen["visual_plan"] = "Draw the previously unseen interior of the product"
+    screen["visible_copy"] = ["Guaranteed 30 L capacity"]
+    screen["forbidden_elements"] = "No full backpack hero. Only the side-pocket macro."
+    gateway = Gateway(raw)
+    doc = create(client, gateway)
+    job_id = confirm(client, doc)
+    assert execute(client, gateway, job_id) == "completed"
+    (image,) = gateway.images
+    assert "Guaranteed 30 L" not in image.prompt
+    assert "previously unseen interior" not in image.prompt
+    assert "No full backpack hero" not in image.prompt
+    assert "APPROVED EXTERIOR FALLBACK" in image.prompt
+    assert "Red front exterior" in image.prompt
+
+
+@pytest.mark.parametrize(
+    "mutate", ["overlap", "duplicate", "out_of_bounds", "wrong_photo"],
+)
 def test_malformed_geometry_cannot_be_compiled(mutate):
     from app.errors import ApiError
 
@@ -611,13 +786,23 @@ def test_malformed_geometry_cannot_be_compiled(mutate):
     elif mutate == "duplicate":
         raw = proposal(screens=2)
         raw["references"][0]["columns"][0]["screens"][0]["end_y"] = 1000
-    else:
+    elif mutate == "out_of_bounds":
         raw["references"][0]["columns"][0]["bbox"][0] = -1
+    else:
+        screen = raw["references"][0]["columns"][0]["screens"][0]
+        screen["product_evidence"] = ["E02"]
+    record = ("r.png", "image/png", "0" * 64, "r", 80, 90)
     with pytest.raises(ApiError):
         compile_plan(
             raw,
-            {"references": [{"asset_id": "r", "aspect_ratio": "follow-reference"}]},
-            {"r": ("r.png", "image/png", "0" * 64, "r", 80, 90)},
+            {
+                "references": [{"asset_id": "r", "aspect_ratio": "follow-reference"}],
+                "product_asset_ids": ["p"],
+                "_fast_product_evidence": {
+                    "E01": {"asset_id": "p", "visible_feature": "Red front exterior"},
+                },
+            },
+            {"r": record, "p": record},
             "doc",
             "ws",
             "1" * 64,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
@@ -39,7 +40,23 @@ def _object(properties: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def response_schema(count: int) -> dict[str, Any]:
+def product_evidence_schema(product_count: int) -> dict[str, Any]:
+    return _object({
+        "observations": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 48,
+            "items": _object({
+                "photo_index": {
+                    "type": "integer", "minimum": 1, "maximum": product_count,
+                },
+                "visible_feature": {"type": "string", "minLength": 3, "maxLength": 200},
+            }),
+        },
+    })
+
+
+def response_schema(count: int, evidence_ids: list[str]) -> dict[str, Any]:
     short = {"type": "string", "minLength": 1, "maxLength": 1200}
     screen = _object(
         {
@@ -48,6 +65,13 @@ def response_schema(count: int) -> dict[str, Any]:
             "visual_plan": {"type": "string", "minLength": 20, "maxLength": 2000},
             "visible_copy": {"type": "array", "items": short, "maxItems": 16},
             "forbidden_elements": short,
+            "reference_proof_visible": {"type": "boolean"},
+            "product_evidence": {
+                "type": "array",
+                "maxItems": 8,
+                "uniqueItems": True,
+                "items": {"type": "string", "enum": evidence_ids},
+            },
         }
     )
     column = _object(
@@ -121,9 +145,9 @@ def compile_plan(
     content_hash: str,
 ) -> dict[str, Any]:
     """Validate geometry and completeness, without manufacturing a visual verdict."""
-    if not Draft202012Validator(response_schema(len(values["references"]))).is_valid(
-        raw
-    ):
+    source_evidence = values["_fast_product_evidence"]
+    schema = response_schema(len(values["references"]), list(source_evidence))
+    if not Draft202012Validator(schema).is_valid(raw):
         raise ApiError(
             502, "FAST_REPLICA_PLAN_INVALID", "快速方案不完整，未启动生图，请重试分析。"
         )
@@ -180,6 +204,26 @@ def compile_plan(
                         "FAST_REPLICA_PLAN_INVALID",
                         "参考图中仍有过长画面，请拆分参考图后重试。",
                     )
+                if not screen["reference_proof_visible"]:
+                    # Keep the screen slot and geometry when the benchmark shows
+                    # a product view or claim the seller has not supplied.
+                    screen = {
+                        **screen,
+                        "exterior_fallback": True,
+                        "page_duty": "Show the product's photographed exterior.",
+                        "visual_plan": (
+                            "Show the uploaded angle with complete product shape "
+                            "or use a close-up of a visible feature. Keep reference "
+                            "colors, graphic hierarchy and spacing where compatible. "
+                            "For an empty evidence list, follow the benchmark's "
+                            "background composition without a product depiction."
+                        ),
+                        "forbidden_elements": (
+                            "No products or accessories borrowed from the benchmark, "
+                            "invented construction, unsupported claims or unseen views."
+                        ),
+                        "visible_copy": [],
+                    }
                 units.append(
                     {
                         "id": f"F{len(units) + 1:03}",
@@ -190,6 +234,9 @@ def compile_plan(
                         "bbox": bbox,
                         "canvas": canvas,
                         **screen,
+                        "product_evidence": [
+                            source_evidence[key] for key in screen["product_evidence"]
+                        ],
                     }
                 )
                 top = bottom
@@ -230,6 +277,24 @@ def image_prompt(plan: dict[str, Any], unit: dict[str, Any]) -> str:
         "Build a new scene and composition for the user's product; never simply swap "
         "the product in the original scene."
     )
+    if unit.get("exterior_fallback"):
+        method = (
+            "APPROVED EXTERIOR FALLBACK. The photographed exterior or context "
+            "layout replaces the benchmark's unsupported product view and framing. "
+            "Use the reference for compatible graphic style and geometry only. "
+            "Follow the approved visual_plan for product placement and crop."
+        )
+    product_evidence = ""
+    if "product_evidence" in unit:
+        product_evidence = (
+            "\nAPPROVED_PRODUCT_EVIDENCE="
+            + json.dumps(unit["product_evidence"], ensure_ascii=False)
+            + "\nUse IMAGE_BINDINGS to identify each original by asset ID and role. "
+            "Show only the product "
+            "view and details supported by those photos. Do not invent an interior, "
+            "back, connection or accessory from the benchmark. An empty evidence "
+            "list means this is a context or typography page with no product depiction."
+        )
     return (
         "Create exactly ONE finished ecommerce screen at "
         f"{unit['canvas'][0]}x{unit['canvas'][1]}, high quality. "
@@ -255,6 +320,7 @@ def image_prompt(plan: dict[str, Any], unit: dict[str, Any]) -> str:
             },
             ensure_ascii=False,
         )
+        + product_evidence
         + "\nPreserve real product shape, material, colors and readable "
         "physical marks. "
         "Only user facts and readable product originals support claims. Never "
@@ -316,12 +382,103 @@ async def analyse(
         (skill_root / "references" / name).read_text(encoding="utf-8")
         for name in chapters
     )
+    product_sources = tuple(s for s in sources if s.source_role == "product_reference")
+    schema = product_evidence_schema(len(product_sources))
+    values.update(analysis_stage="核对商品原图可见细节", progress=10)
+    save("analysing", values)
+    source_read = None
+    source_costs: list[int | None] = []
+    for attempt in range(2):
+        if not current():
+            return
+        source_read = await gateway.plan(PlannerRequest(
+            workspace_id=workspace_id,
+            job_id=document_id,
+            group_key="fast-replica-product-evidence",
+            sources=product_sources,
+            page_count=1,
+            language=values["language"],
+            product_name="用户商品",
+            platform_code=values["platform_code"],
+            size="1024x1024",
+            idempotency_key=f"{document_id}:{values['analysis_attempt_id']}:source-{attempt}",
+            planning_profile="image_fidelity_prepare",
+            product_information=(json.dumps({
+                "schema": schema,
+                "instruction": (
+                    "Inspect the attached product originals in their supplied order. "
+                    "List observable views, body shape, visible parts and accessories. "
+                    "Tie each observation to its one-based photo "
+                    "index. Only list a visible part; a model of a backpack does not "
+                    "establish its interior, back or hidden attachment. Do not infer "
+                    "material, capacity, function or included accessories. Describe "
+                    "motifs without transcribing text. Include ordinary exterior "
+                    "observations if there is no detail close-up. Return JSON only."
+                ),
+            }, ensure_ascii=False),),
+        ))
+        source_costs.append(source_read.actual_cost_micros)
+        if not source_read.error_code and Draft202012Validator(schema).is_valid(
+            source_read.payload
+        ):
+            break
+        if attempt == 0:
+            await asyncio.sleep(1)
+    if not current():
+        return
+    assert source_read is not None
+    payload = source_read.payload
+    observations = (
+        payload["observations"]
+        if not source_read.error_code
+        and isinstance(payload, dict)
+        and Draft202012Validator(schema).is_valid(payload)
+        else [
+            {
+                "photo_index": index,
+                "visible_feature": "Product exterior in exactly the uploaded view.",
+            }
+            for index in range(1, len(product_sources) + 1)
+        ]
+    )
+    evidence = {
+        f"E{i:02d}": {
+            "asset_id": product_sources[row["photo_index"] - 1].asset_id,
+            "visible_feature": row["visible_feature"],
+        }
+        for i, row in enumerate(observations, 1)
+    }
+    values["_fast_product_evidence"] = evidence
+    values.update(analysis_stage="按商品原图证据规划复刻", progress=25)
+    save("analysing", values)
+    system += (
+        "\nThe product_evidence_inventory was read before viewing any benchmark. "
+        "The named IDs are the only visible product proof for this plan. Copy "
+        "the matching IDs into product_evidence for each page. The benchmark "
+        "establishes composition, layout and page function only. If it needs "
+        "an angle, feature or accessory missing from the inventory, express the "
+        "buyer question with an observed exterior view or a contextual layout. "
+        "Set reference_proof_visible=false when any feature necessary to prove "
+        "the benchmark page's main claim is absent or uncertain. The evidence "
+        "must name the same part in the required view. A front pocket does not "
+        "prove bottle fit or the shape of a side pocket. A loose strap does not "
+        "show the stitching at its attachment. Select relevant exterior IDs "
+        "for the substitute and leave visible_copy empty. "
+        "Never describe a hidden interior, rear, connection or other absent "
+        "proof. An empty product_evidence list is allowed only on a context page "
+        "without product imagery. Every factual headline, badge, caption and "
+        "footer in visible_copy must have its full meaning supported by user_facts "
+        "or the selected evidence. Do not claim waterproofing, capacity, durability "
+        "or included extras from appearance or benchmark copy. Keep style and "
+        "layout with supported copy or a visual-only page when proof is missing. "
+        "Reserve visual_plan for composition, not additional copy or claims."
+    )
     result = await gateway.plan(
         PlannerRequest(
             workspace_id=workspace_id,
             job_id=document_id,
             group_key="fast-replica-suite",
-            sources=tuple(sources),
+            sources=tuple(s for s in sources if s.source_role == "style_reference"),
             page_count=len(values["references"]),
             language=values["language"],
             product_name="用户商品",
@@ -340,7 +497,10 @@ async def analyse(
                         "products": values["product_asset_ids"],
                         "references": values["references"],
                         "source_bindings": source_binding(values, records),
-                        "response_schema": response_schema(len(values["references"])),
+                        "product_evidence_inventory": evidence,
+                        "response_schema": response_schema(
+                            len(values["references"]), list(evidence)
+                        ),
                     },
                     ensure_ascii=False,
                 ),
@@ -358,7 +518,11 @@ async def analyse(
         "error_code": result.error_code,
         "raw": result.payload,
     }
-    values["analysis_cost_micros"] = result.actual_cost_micros
+    costs = [*source_costs, result.actual_cost_micros]
+    values["analysis_cost_micros"] = (
+        sum(cost for cost in costs if cost is not None)
+        if all(cost is not None for cost in costs) else None
+    )
     save("analysing", values)
     if result.error_code:
         raise ApiError(
@@ -369,13 +533,14 @@ async def analyse(
     plan = compile_plan(
         result.payload, values, records, document_id, workspace_id, content_hash
     )
+    values.pop("_fast_product_evidence", None)
     values.update(
         _fast_plan=plan,
         plan_hash=canonical_hash(plan),
         skill_id=skill_id,
         skill_content_hash=content_hash,
         planning_status="STRUCTURALLY_VALIDATED",
-        planning_rounds=1,
+        planning_rounds=1 + len(source_costs),
         post_generation_review="disabled",
         progress=100,
         plans=[
