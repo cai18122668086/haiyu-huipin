@@ -18,6 +18,7 @@ from app.image_fidelity import (
     MATTE,
     PREPARE,
     READBACK,
+    REVIEW,
     FidelityGateway,
     readback_matches,
     selection_constraint,
@@ -85,6 +86,26 @@ def test_independent_literal_readback_rejects_wrong_or_unknown_print(transcripti
     assert readback_matches({"text_runs": ["モ\nモ\nン\nガ"]}, preparation()) is True
 
 
+@pytest.mark.parametrize(
+    "runs,accepted",
+    [
+        (["12+", "ROSE & LILY", "12+", "MINT & SAGE"], True),
+        (["12+", "ROSE LILY", "12+", "MINT & SAGE"], False),
+        (["12+", "ROSE & LILV", "12+", "MINT & SAGE"], False),
+        (["12+", "ROSE & LILY", "MINT & SAGE"], False),
+        (["12+", "ROSE & LILY 12+", "MINT & SAGE"], False),
+        (["12+", "ROSE & SAGE", "12+", "MINT & LILY"], False),
+    ],
+)
+def test_ocr_word_grouping_preserves_each_products_complete_print(runs, accepted):
+    groups = [["12+", "ROSE", "&", "LILY"], ["12+", "MINT", "&", "SAGE"]]
+    source = {
+        "selected_regions": [{"visible_print": group} for group in groups],
+        "literal_print_ledger": groups[0] + groups[1],
+    }
+    assert readback_matches({"text_runs": runs}, source) is accepted
+
+
 def test_character_name_cannot_replace_original_copyright():
     value = preparation()
     value["literal_print_ledger"] = ["モモンガ", "©nagano"]
@@ -92,6 +113,45 @@ def test_character_name_cannot_replace_original_copyright():
     assert readback_matches({"text_runs": ["モモンガ", "©nagano"]}, value)
     with pytest.raises(ValidationError):
         validate_preparation(value, ("product",))
+
+
+@pytest.mark.parametrize("focused,isolated,may_check,accepted", [
+    ("GREEN", "GREEN", True, True),
+    ("GREEN", "GREN", True, False),
+    ("GREEN", "UNREADABLE", True, False),
+    ("GREN", "GREEN", False, False),
+    ("OTHER", "OTHER", False, False),
+])
+def test_inventory_spelling_requires_two_agreeing_views_and_its_own_source_crop(
+    focused, isolated, may_check, accepted,
+):
+    from types import SimpleNamespace
+
+    class Reader(Gateway):
+        async def plan(self, call):
+            result = await super().plan(call)
+            return replace(result, payload={"text_runs": [isolated, "12+"]})
+
+    def reading(word):
+        return SimpleNamespace(error_code=None, payload={"text_runs": [word, "12+"]})
+
+    value = preparation()
+    value["selected_regions"][0]["visible_print"] = ["GREN", "12+"]
+    value["source_inventory"] = deepcopy(value["selected_regions"])
+    reader = Reader()
+    req = request(reader)
+    plans = []
+    corrected = asyncio.run(ScopedFidelity(reader, None, None)._reread_source_spelling(
+        req, req.sources[:1], value, reading("GREEN"), reading(focused), plans,
+    ))
+    assert bool(plans) == may_check
+    assert (corrected is not None) == accepted
+    assert value["selected_regions"][0]["visible_print"] == ["GREN", "12+"]
+    if accepted:
+        assert corrected["source_inventory"] == corrected["selected_regions"]
+        assert corrected["selected_regions"][0]["visible_print"] == ["GREEN", "12+"]
+        assert not readback_matches({"text_runs": ["GREN", "12+"]}, corrected)
+        assert json.loads(reader.plans[0].product_information[0]).keys() == {"schema"}
     assert validate_preparation(value, ("product",), allow_stored=True) == value
 
 
@@ -318,6 +378,28 @@ def test_preparation_contract_correction_is_bounded_before_image_dispatch(
         assert len(gateway.plans) == 2 and not gateway.edits
 
 
+@pytest.mark.parametrize(
+    ("extra", "accepted"),
+    [({"type": "json_object"}, True), ({"type": "other"}, False),
+     ({"type": "json_object", "unknown": 1}, False)],
+)
+def test_prepare_accepts_only_echoed_json_format_tag(extra, accepted):
+    class TaggedGateway(Gateway):
+        async def plan(self, call):
+            if call.planning_profile != PREPARE:
+                return await super().plan(call)
+            self.plans.append(call)
+            payload = {**preparation(), **extra}
+            return PlannerCallResult(payload, "source", {}, {"reported": True}, 0.1, 2)
+
+    gateway = TaggedGateway()
+    asyncio.run(ScopedFidelity(gateway, None, None).edit(request(gateway)))
+    assert len([p for p in gateway.plans if p.planning_profile == PREPARE]) == (
+        1 if accepted else 2
+    )
+    assert len(gateway.edits) == int(accepted)
+
+
 def test_invalid_selection_geometry_is_corrected_with_the_original_sources():
     class InvertedBoxGateway(Gateway):
         async def plan(self, call):
@@ -340,17 +422,19 @@ def test_invalid_selection_geometry_is_corrected_with_the_original_sources():
     assert len(gateway.edits) == 1
 
 
+@pytest.mark.parametrize("job_type", ["creative_image", "reference_remix"])
+@pytest.mark.parametrize("first_read", [["UNREADABLE"], ["モモンガ", "UNREADABLE"]])
 @pytest.mark.parametrize("focused_matches", [True, False, None])
-def test_creative_print_check_uses_new_evidence_and_remains_fail_closed(
-    focused_matches,
+def test_source_print_check_uses_new_evidence_and_remains_fail_closed(
+    job_type, first_read, focused_matches,
 ):
     from app.provider_diagnostics import retained_metrics
 
-    class CreativeGuard(ScopedFidelity):
+    class PrintGuard(ScopedFidelity):
         def _context(self, call):
-            return {"job_type": "creative_image", "settings": {"instruction": "换背景"}}
+            return {"job_type": job_type, "settings": {"instruction": "换背景"}}
 
-    class CreativeGateway(Gateway):
+    class PrintGateway(Gateway):
         async def plan(self, call):
             result = await super().plan(call)
             if call.planning_profile == PREPARE:
@@ -363,7 +447,7 @@ def test_creative_print_check_uses_new_evidence_and_remains_fail_closed(
                 and call.idempotency_key.endswith(":source")
                 and focused_matches is not None
             ):
-                result.payload["text_runs"] = ["モモンガ", "UNREADABLE"]
+                result.payload["text_runs"] = first_read
             if (
                 call.planning_profile == READBACK
                 and call.idempotency_key.endswith(":source-physical-print-regions")
@@ -372,8 +456,8 @@ def test_creative_print_check_uses_new_evidence_and_remains_fail_closed(
                 result.payload["text_runs"] = ["another product"]
             return result
 
-    gateway = CreativeGateway()
-    result = asyncio.run(CreativeGuard(gateway, None, None).edit(request(gateway)))
+    gateway = PrintGateway()
+    result = asyncio.run(PrintGuard(gateway, None, None).edit(request(gateway)))
     readbacks = [
         call for call in gateway.plans if call.planning_profile == READBACK
     ]
@@ -421,6 +505,46 @@ def request(gateway):
         "same-key",
         "40x40",
     )
+
+
+def test_bound_main_image_reviews_only_one_page_and_its_source():
+    gateway = Gateway()
+    item = request(gateway)
+    context = {
+        "job_type": "domestic_main_image",
+        "settings": {
+            "main_image_speed": "native_fast",
+            "page_references": [{"photo_index": 1}],
+            "instruction": "Show an unrelated angle on another page",
+            "scenes": ["Show installation on page three"],
+            "selling_points": ["Unrelated proof on another page"],
+        },
+    }
+    evidence = replace(
+        item.sources[0],
+        asset_id="derived-source-evidence",
+        source_role="product_detail",
+    )
+
+    async def audit():
+        response = await gateway.edit(item)
+        return await ScopedFidelity(gateway, None, None)._review(
+            item, context, (*item.sources, evidence), preparation(), [], response
+        )
+
+    result = asyncio.run(audit())
+    planner_request = gateway.plans[0]
+    review_context = json.loads(planner_request.product_information[0])
+    assert "this standalone square" in planner_request.system_prompt
+    assert "unrelated angle" not in planner_request.system_prompt
+    assert list(review_context["settings"]) == ["instruction"]
+    assert "clean pair seam" not in review_context["instruction"]
+    assert "each panel" not in review_context["instruction"]
+    assert review_context["generation_contract"] == item.prompt
+    assert [source.asset_id for source in planner_request.sources] == [
+        "product", "derived-source-evidence", "candidate"
+    ]
+    assert result.error_code == "IMAGE_FIDELITY_REJECTED"
 
 
 @pytest.mark.parametrize(
@@ -488,6 +612,16 @@ def test_only_acknowledged_transient_source_planning_repeats(
         assert calls[0].sources == calls[1].sources
         assert calls[0].product_information == calls[1].product_information
         assert calls[0].idempotency_key != calls[1].idempotency_key
+    else:
+        from app.provider_diagnostics import public_failure_message, retained_metrics
+
+        details = retained_metrics(result.raw_usage)
+        assert details["image_fidelity"]["planner_http_status"] == status
+        if status == 400:
+            message = public_failure_message(
+                result.error_code, result.error_message, details
+            )
+            assert message and "商品识别服务拒绝" in message
     assert result.actual_cost_micros == 2 * len(gateway.plans) + 10 * len(gateway.edits)
 
 
@@ -523,8 +657,10 @@ def test_rejected_or_malformed_review_never_regenerates(malformed, review_calls)
     assert audited.retained.sha256 == gateway.artifact.sha256
     assert result.actual_cost_micros == 10 + 2 * (2 + review_calls)
     assert len({p.idempotency_key for p in gateway.plans}) == len(gateway.plans)
-    assert gateway.edits[0].sources[0].payload == request(gateway).sources[0].payload
-    assert gateway.edits[0].sources[1].source_role == "product_detail"
+    assert gateway.edits[0].sources == request(gateway).sources
+    assert any(
+        source.source_role == "product_detail" for source in gateway.plans[-1].sources
+    )
 
 
 def test_reconciliation_keeps_original_request_and_no_preparation():
@@ -537,7 +673,7 @@ def test_reconciliation_keeps_original_request_and_no_preparation():
     assert gateway.plans == []
 
 
-def test_new_guard_reconciliation_reconstructs_frozen_prompt_and_crops():
+def test_new_guard_reconciliation_reuses_frozen_prompt_and_original_sources():
     gateway = Gateway(outcome=ProviderOutcome.OUTCOME_UNKNOWN)
     audited = ScopedFidelity(gateway, None, None)
     original = request(gateway)
@@ -830,6 +966,7 @@ def test_durable_binding_and_private_candidate_survive_restart(client):
 
 class PixelGateway(Gateway):
     image_fidelity_source_pixels_enabled = True
+    image_fidelity_source_compositing_enabled = True
     image_fidelity_source_model_path = None
 
     async def plan(self, call):
@@ -921,6 +1058,76 @@ def pixel_extraction(sources, preparation, model):
     with Image.open(BytesIO(sources[0].payload)) as im:
         layer = artifact(im.convert("RGBA"), "source-original.png")
     return (PixelLayer(layer, sources[0].asset_id, sources[0].sha256, (0, 0, 40, 40)),)
+
+
+@pytest.mark.parametrize(("job_type", "settings"), [
+    ("product_image", {"task_type": "scene_main"}),
+    ("product_image", {"task_type": "white_background"}),
+    ("creative_image", {"instruction": "换背景，保留商品"}),
+    ("reference_remix", {"instruction": "换背景，保留商品"}),
+    ("domestic_main_image", {"main_image_speed": "native_fast",
+                             "page_references": [{"photo_index": 1}],
+                             "instruction": "Requirement for another page"}),
+    ("amazon_visual_suite", {}),
+    ("detail_pack", {}),
+])
+def test_model_rendering_is_default_even_with_source_pixel_tools_available(
+    monkeypatch, job_type, settings,
+):
+    class ModelGateway(Gateway):
+        image_fidelity_source_pixels_enabled = True
+
+    class DirectGuard(ScopedFidelity):
+        def _context(self, call):
+            return {"job_type": job_type, "settings": settings}
+
+    def must_not_segment(*args, **kwargs):
+        pytest.fail("Model-rendered inputs should never require local segmentation")
+
+    monkeypatch.setattr("app.source_pixels.extract_layers", must_not_segment)
+    gateway = ModelGateway(outcome=ProviderOutcome.OUTCOME_UNKNOWN)
+    guard = DirectGuard(gateway, None, None)
+    guard._native_pair = job_type == "detail_pack"
+    original = request(gateway)
+    if job_type == "reference_remix":
+        assert asyncio.run(guard.prepare_source_identity(original)) == {
+            "enabled": False, "calls": [],
+        }
+
+    result = asyncio.run(guard.edit(original))
+
+    assert result.outcome == ProviderOutcome.OUTCOME_UNKNOWN
+    assert guard.frozen["pixel_recipe"] is None
+    assert len(gateway.edits) == 1
+    assert gateway.edits[0].sources == original.sources
+    assert [plan.planning_profile for plan in gateway.plans] == [PREPARE, READBACK]
+    assert "Requirement for another page" not in gateway.edits[0].prompt
+
+
+def test_model_rendered_scene_delivers_the_reviewed_provider_artifact():
+    class ModelGateway(Gateway):
+        image_fidelity_source_pixels_enabled = True
+
+        async def plan(self, call):
+            result = await super().plan(call)
+            if call.planning_profile == REVIEW:
+                return replace(result, payload=review())
+            return result
+
+    class SceneGuard(ScopedFidelity):
+        def _context(self, call):
+            return {
+                "job_type": "product_image",
+                "settings": {"task_type": "scene_main"},
+            }
+
+    gateway = ModelGateway()
+    original = request(gateway)
+    result = asyncio.run(SceneGuard(gateway, None, None).edit(original))
+
+    assert result.outcome == ProviderOutcome.SUCCEEDED
+    assert result.artifact is gateway.artifact
+    assert gateway.edits[0].sources == original.sources
 
 
 @pytest.mark.parametrize("instruction", [
@@ -1241,6 +1448,29 @@ def test_source_geometry_precedes_brief_without_freezing_or_dispatching_an_image
     assert len([p for p in gateway.plans if p.planning_profile == PREPARE]) == 1
 
 
+@pytest.mark.parametrize("repeats", [False, True])
+def test_malformed_matte_has_one_schema_correction_before_dispatch(
+    monkeypatch, repeats
+):
+    monkeypatch.setattr("app.source_pixels.extract_layers", pixel_extraction)
+
+    class MalformedMatte(PixelGateway):
+        async def plan(self, call):
+            result = await super().plan(call)
+            if call.planning_profile == MATTE and (
+                repeats or not call.idempotency_key.endswith(":contract-1")
+            ):
+                result.payload["un"] = result.payload.pop("unresolved")
+            return result
+
+    gateway = MalformedMatte()
+    result = asyncio.run(PixelGuard(gateway, None, None).edit(request(gateway)))
+    audits = [p for p in gateway.plans if p.planning_profile == MATTE]
+    assert len(audits) == 2 and audits[0].sources == audits[1].sources
+    assert bool(gateway.edits) is not repeats
+    assert (result.error_code is None) is not repeats
+
+
 @pytest.mark.parametrize("accepted", [True, False])
 def test_suite_reuses_only_identical_audited_source_pixels_and_never_fishes_failures(
     monkeypatch, accepted
@@ -1292,6 +1522,31 @@ def test_suite_reuses_only_identical_audited_source_pixels_and_never_fishes_fail
     else:
         assert one.error_code == two.error_code == "SOURCE_PRODUCT_UNCLEAR"
         assert gateway.edits == []
+
+
+@pytest.mark.parametrize("tight_extracts", [True, False])
+def test_unclear_first_extraction_tries_tighter_source_before_dispatch(
+    monkeypatch, tight_extracts
+):
+    from app import source_pixels
+
+    attempts = []
+
+    def extraction(sources, preparation, model, *, tight_context=False):
+        attempts.append(tight_context)
+        if not tight_context or not tight_extracts:
+            raise source_pixels.SourceForegroundUnclear("No connected product")
+        return pixel_extraction(sources, preparation, model)
+
+    monkeypatch.setattr(source_pixels, "extract_layers", extraction)
+    gateway = PixelGateway()
+    result = asyncio.run(PixelGuard(gateway, None, None).edit(request(gateway)))
+
+    assert attempts == [False, True]
+    matte_calls = [plan for plan in gateway.plans if plan.planning_profile == MATTE]
+    assert len(matte_calls) == int(tight_extracts)
+    assert len(gateway.edits) == int(tight_extracts)
+    assert result.error_code == (None if tight_extracts else "SOURCE_PRODUCT_UNCLEAR")
 
 
 @pytest.mark.parametrize("second_pass", [True, False])
@@ -1397,7 +1652,7 @@ def test_empty_foreground_and_inspection_failure_have_distinct_recovery(
 ):
     from app.source_pixels import SourceForegroundUnclear
 
-    def extract(*args):
+    def extract(*args, tight_context=False):
         if photo_problem:
             raise SourceForegroundUnclear("No reliable foreground")
         raise OSError("Model file unavailable")
@@ -1460,6 +1715,7 @@ def test_source_pixel_reconciliation_reuses_frozen_wire_prompt_and_mattes(monkey
     sent = gateway.edits[0]
     restarted = PixelGuard(gateway, None, None)
     restarted.frozen, restarted.evidence = guard.frozen, guard.evidence
+    gateway.image_fidelity_source_compositing_enabled = False
 
     def must_not_run(*args, **kwargs):
         raise AssertionError(
@@ -1549,3 +1805,67 @@ def test_native_pair_composes_only_approved_source_layers_after_one_background(
             assert image.getpixel((20, 20)) == (255, 0, 0, 255)
             assert image.getpixel((20, 60)) == (255, 0, 0, 255)
         assert original.prompt == "Change the person; retain source clothes"
+
+
+@pytest.mark.parametrize("envelope", ["scalar", "enum", "type", "ambiguous"])
+def test_action_main_image_requires_and_forwards_physical_support(
+    monkeypatch, envelope
+):
+    monkeypatch.setattr("app.source_pixels.extract_layers", pixel_extraction)
+
+    class ActionGuard(PixelGuard):
+        def _context(self, call):
+            return {
+                "job_type": "domestic_main_image",
+                "item_key": "MAIN-04",
+                "settings": {
+                    "instruction": "场景操作页呈现真实接触关系",
+                    "main_image_speed": "native_fast",
+                },
+            }
+
+    class ActionGateway(PixelGateway):
+        async def plan(self, call):
+            result = await super().plan(call)
+            if call.planning_profile == BACKGROUND:
+                schema = json.loads(call.product_information[0])["schema"]
+                assert "scene_support" in schema["required"]
+                assert "graphic" not in schema["properties"]["scene_support"]["enum"]
+                support = (
+                    "resting_surface"
+                    if envelope == "scalar"
+                    else {envelope: "resting_surface", "description": "visible surface"}
+                )
+                if envelope == "ambiguous":
+                    support = {
+                        "type": "graphic",
+                        "enum": "resting_surface",
+                        "description": "conflicting choices",
+                    }
+                result.payload.update(
+                    scene_support=support,
+                    placements=[
+                        {
+                            "layer_index": 0,
+                            "panel": 0,
+                            "panel_box": [0.2, 0.2, 0.8, 0.8],
+                        }
+                    ],
+                )
+            return result
+
+    gateway = ActionGateway()
+    guard = ActionGuard(gateway, None, None)
+    call = replace(
+        request(gateway), prompt="【页面版式合同】原型=ACTION_DIAGONAL_SCENE"
+    )
+    result = asyncio.run(guard.edit(call))
+    if envelope == "ambiguous":
+        assert result.error_code == "IMAGE_FIDELITY_PREPARATION_FAILED"
+        assert not gateway.edits
+        return
+    # The 40px fixture also exercises the real domestic canvas rejection.
+    assert result.raw_usage["metrics"]["image_fidelity"]["failed_checks"] == ["canvas"]
+    assert gateway.edits[0].prompt.startswith("ACTION SCENE")
+    assert "registration guide" in gateway.edits[0].prompt
+    assert guard.frozen["pixel_recipe"]["surface_shadow_version"] == "source-alpha-v1"

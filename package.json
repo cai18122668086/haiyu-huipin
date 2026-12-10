@@ -31,7 +31,7 @@
     "supertokens-web-js": "0.16.0"
   },
   "devDependencies": {
-    "@cloudflare/vite-plugin": "1.66.0",
+    "@cloudflare/vite-plugin": "1.72.1",
     "@tailwindcss/postcss": "4.2.1",
     "@types/node": "22.19.19",
     "@types/react": "19.2.14",
@@ -47,7 +47,7 @@
     "typescript": "5.9.3",
     "vinext": "0.0.50",
     "vite": "8.3.5",
-    "wrangler": "4.156.0",
+    "wrangler": "4.171.0",
     "picomatch": "https://raw.githubusercontent.com/cai18122668086/haiyu-huipin/07a54ff5cc03bab5ca632d7ef4daa71e9f855f9a/vendor/picomatch-v4.tgz",
     "picomatch-v2": "https://raw.githubusercontent.com/cai18122668086/haiyu-huipin/07a54ff5cc03bab5ca632d7ef4daa71e9f855f9a/vendor/picomatch-v2.tgz"
   },

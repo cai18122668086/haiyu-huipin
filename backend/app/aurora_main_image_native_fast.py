@@ -43,6 +43,19 @@ SKILL_ID = "aurora-domestic-ecommerce-main-image-native-fast"
 PROFILE = "aurora_native_fast_identity"
 
 
+def page_reference(
+    settings: dict[str, Any], ids: list[str], index: int
+) -> dict[str, str] | None:
+    references = settings.get("page_references")
+    if references is None:
+        return None
+    ref = references[index]
+    return {
+        "asset_id": ids[ref["photo_index"] - 1],
+        "visible_evidence": ref["visible_evidence"],
+    }
+
+
 @dataclass(frozen=True)
 class NativeFastHarnessRunner(AuroraHarnessRunner):
     skill_root: Path = default_skill_root(SKILL_ID)
@@ -117,6 +130,9 @@ def validate_plan(plan: JobPlanRecord, job: JobRecord) -> None:
     ] != list(PAGE_ROLES):
         raise AuroraPlanningError("Native fast plan must preserve all six page duties")
     for page in pages:
+        reference = page_reference(
+            job.configuration["settings"], ids, page["page_index"]
+        )
         if (
             not isinstance(page.get("prompt"), str)
             or not page["prompt"].strip()
@@ -125,6 +141,11 @@ def validate_plan(plan: JobPlanRecord, job: JobRecord) -> None:
             or len(page["source_asset_ids"]) != len(set(page["source_asset_ids"]))
             or hashlib.sha256(page["prompt"].encode()).hexdigest()
             != page.get("prompt_sha256")
+            or page.get("dispatch_reference") != reference
+            or (
+                reference is not None
+                and reference["asset_id"] not in page["source_asset_ids"]
+            )
         ):
             raise AuroraPlanningError("Native fast frozen prompt or references changed")
     if BundledSkillManifestValidator().validate(SKILL_ID) != payload.get(
@@ -341,12 +362,14 @@ class NativeFastMainImagePlanner(AuroraMainImagePlanner):
                     source_ids = list(
                         dict.fromkeys([page["edit_target_evidence_id"], *source_ids])
                     )
+                reference = page_reference(settings, ids, index)
                 pages.append(
                     {
                         **page,
                         **public["pages"][index],
                         "prompt": page["prompt"],
                         "source_asset_ids": source_ids,
+                        **({"dispatch_reference": reference} if reference else {}),
                         "prompt_sha256": hashlib.sha256(
                             page["prompt"].encode()
                         ).hexdigest(),

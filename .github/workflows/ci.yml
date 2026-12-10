@@ -188,7 +188,8 @@ jobs:
         with:
           node-version: 22
           package-manager-cache: false
-      - run: python -m pip install -e "./backend"
+      - run: >-
+          python -m pip install --require-hashes --only-binary=:all: -r backend/requirements.lock
       - run: npm ci
       - run: npm run api:export
       - run: npm run api:generate

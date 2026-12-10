@@ -4281,6 +4281,11 @@ export interface components {
             main_image_speed?: "standard" | "native_fast";
             /** Offers */
             offers?: string[];
+            /**
+             * Page References
+             * @description One uploaded reference and its visible evidence for each native-fast page.
+             */
+            page_references?: components["schemas"]["DomesticMainImagePageReference"][] | null;
             /** Product Attributes */
             product_attributes?: string[];
             /** Product Name */
@@ -4320,6 +4325,13 @@ export interface components {
              * @enum {string}
              */
             type: "domestic_main_image";
+        };
+        /** DomesticMainImagePageReference */
+        DomesticMainImagePageReference: {
+            /** Photo Index */
+            photo_index: number;
+            /** Visible Evidence */
+            visible_evidence: string;
         };
         /** DraftJobUpdate */
         DraftJobUpdate: {

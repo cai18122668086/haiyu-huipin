@@ -193,6 +193,8 @@ class Settings(BaseSettings):
     image_fidelity_matte_model: str = ""
     image_fidelity_font_path: Path = Path("/app/fonts/NotoSansCJKsc-Regular.otf")
     image_fidelity_source_pixels_enabled: bool = False
+    # Opt in to producing the background separately and compositing source cutouts.
+    image_fidelity_source_compositing_enabled: bool = False
     image_fidelity_source_model_path: Path = Path("/app/models/u2net.onnx")
     # Exact CDN hosts trusted by the operator for local proxy fake-IP DNS.
     # Public DNS results require no allowlist; private/LAN addresses stay denied.

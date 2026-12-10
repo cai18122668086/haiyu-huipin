@@ -567,6 +567,11 @@ def _main_image_speed_schema(schema: dict[str, Any]) -> None:
     schema.pop("default", None)
 
 
+class DomesticMainImagePageReference(BaseModel):
+    photo_index: int = Field(ge=1, strict=True)
+    visible_evidence: str = Field(min_length=1, max_length=220)
+
+
 class DomesticMainImageConfiguration(BaseModel):
     main_image_speed: Literal["standard", "native_fast"] = Field(
         default="standard",
@@ -579,8 +584,16 @@ class DomesticMainImageConfiguration(BaseModel):
         value = handler(self)
         if self.main_image_speed == "standard":
             value.pop("main_image_speed", None)
+        if self.page_references is None:
+            value.pop("page_references", None)
         return value
 
+    page_references: list[DomesticMainImagePageReference] | None = Field(
+        default=None, min_length=6, max_length=6,
+        description=(
+            "One uploaded reference and its visible evidence for each native-fast page."
+        ),
+    )
     auto_start_after_plan: bool = True
     product_name: str = Field(min_length=1, max_length=160)
     category: str = Field(min_length=1, max_length=120)
@@ -671,6 +684,21 @@ class DomesticMainImageJobCreate(JobCreateBase):
     type: Literal[JobType.DOMESTIC_MAIN_IMAGE]
     input: DomesticMainImageInput
     configuration: DomesticMainImageConfiguration
+
+    @model_validator(mode="after")
+    def validate_page_references(self) -> "DomesticMainImageJobCreate":
+        references = self.configuration.page_references
+        if references is not None and (
+            self.configuration.main_image_speed != "native_fast"
+            or any(
+                ref.photo_index > len(self.input.product_asset_ids)
+                for ref in references
+            )
+        ):
+            raise ValueError(
+                "Page references require native_fast and valid uploaded photo indices"
+            )
+        return self
 
 
 JobCreate = Annotated[
