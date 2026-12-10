@@ -44,6 +44,7 @@ def proposal(count=1, screens=1):
                                 ),
                                 "visible_copy": ["真实商品"],
                                 "product_evidence": ["E01"],
+                                "reference_proof_visible": True,
                                 "forbidden_elements": (
                                     "No invented claims or source branding"
                                 ),
@@ -278,6 +279,41 @@ def test_failed_screen_retry_does_not_replan_or_regenerate_successes(client):
     # submitted after the explicit retry, regardless of initial completion order.
     assert sorted(r.group_key for r in gateway.images[:2]) == ["F001", "F002"]
     assert [r.group_key for r in gateway.images[2:]] == ["F002"]
+
+
+@pytest.mark.parametrize("generic", [False, True])
+def test_eligible_fast_replica_screens_can_retry_without_resubmitting_held_items(
+    client, generic,
+):
+    class MixedGateway(Gateway):
+        async def edit(self, request):
+            if request.group_key == "F001":
+                self.images.append(request)
+                raise TimeoutError("The first page was already submitted")
+            return await super().edit(request)
+
+    gateway = MixedGateway(proposal(count=2), failure="F002")
+    doc = create(client, gateway, count=2)
+    original = confirm(client, doc)
+    assert execute(client, gateway, original) == "failed"
+    gateway.failure = None
+    response = client.post(
+        f"/api/v1/workspaces/ws_test/jobs/{original}/retry"
+        if generic else ROUTE + f"/sessions/{doc['id']}/jobs/{original}/retry",
+        headers={"Idempotency-Key": str(uuid4())},
+        json={"scope": "failed"} if generic else {"request_id": str(uuid4())},
+    )
+    assert response.status_code == (201 if generic else 202), response.text
+    replay = response.json()
+    replacement = replay["id"] if generic else replay["payload"]["job_ids"][0]
+    assert execute(client, gateway, replacement) == "partial"
+    assert [r.group_key for r in gateway.images[2:]] == ["F002"]
+    result = client.get(f"/api/v1/workspaces/ws_test/jobs/{replacement}").json()
+    held, succeeded = result["items"]
+    assert held["status"] == "failed"
+    assert held["error_code"] == "PROVIDER_OUTCOME_UNKNOWN"
+    assert succeeded["status"] == "succeeded"
+    assert "retry" not in result["allowed_actions"]
 
 
 def test_unknown_image_outcome_blocks_resubmission(client):
@@ -715,6 +751,22 @@ def test_original_default_and_native_protocol_unchanged():
     }
     historical = run_class("exact", V15_BINDING)
     assert sys.modules[historical.__module__].protocol_binding() == V15_BINDING
+
+
+def test_unseen_benchmark_proof_cannot_enter_the_frozen_generation_prompt(client):
+    raw = proposal()
+    screen = raw["references"][0]["columns"][0]["screens"][0]
+    screen["reference_proof_visible"] = False
+    screen["visual_plan"] = "Draw the previously unseen interior of the product"
+    screen["visible_copy"] = ["Guaranteed 30 L capacity"]
+    gateway = Gateway(raw)
+    doc = create(client, gateway)
+    job_id = confirm(client, doc)
+    assert execute(client, gateway, job_id) == "completed"
+    (image,) = gateway.images
+    assert "Guaranteed 30 L" not in image.prompt
+    assert "previously unseen interior" not in image.prompt
+    assert "Red front exterior" in image.prompt
 
 
 @pytest.mark.parametrize(

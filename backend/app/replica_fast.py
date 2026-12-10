@@ -65,6 +65,7 @@ def response_schema(count: int, evidence_ids: list[str]) -> dict[str, Any]:
             "visual_plan": {"type": "string", "minLength": 20, "maxLength": 2000},
             "visible_copy": {"type": "array", "items": short, "maxItems": 16},
             "forbidden_elements": short,
+            "reference_proof_visible": {"type": "boolean"},
             "product_evidence": {
                 "type": "array",
                 "maxItems": 8,
@@ -203,6 +204,21 @@ def compile_plan(
                         "FAST_REPLICA_PLAN_INVALID",
                         "参考图中仍有过长画面，请拆分参考图后重试。",
                     )
+                if not screen["reference_proof_visible"]:
+                    # Keep the screen slot and geometry when the benchmark shows
+                    # a product view or claim the seller has not supplied.
+                    screen = {
+                        **screen,
+                        "page_duty": "Show the product's photographed exterior.",
+                        "visual_plan": (
+                            "Match the benchmark's visual hierarchy and spacing. "
+                            "Use the uploaded angle and listed details. "
+                            "For an empty evidence list, follow the benchmark's "
+                            "background composition without a product depiction. "
+                            "Avoid claims and reconstruction of unseen views."
+                        ),
+                        "visible_copy": [],
+                    }
                 units.append(
                     {
                         "id": f"F{len(units) + 1:03}",
@@ -429,8 +445,13 @@ async def analyse(
         "the matching IDs into product_evidence for each page. The benchmark "
         "establishes composition, layout and page function only. If it needs "
         "an angle, feature or accessory missing from the inventory, express the "
-        "buyer question with an observed exterior view or a factual typography "
-        "page. Rewrite page_duty, visual_plan and visible_copy accordingly. "
+        "buyer question with an observed exterior view or a contextual layout. "
+        "Set reference_proof_visible=false when any feature necessary to prove "
+        "the benchmark page's main claim is absent or uncertain. The evidence "
+        "must name the same part in the required view. A front pocket does not "
+        "prove bottle fit or the shape of a side pocket. A loose strap does not "
+        "show the stitching at its attachment. Select relevant exterior IDs "
+        "for the substitute and leave visible_copy empty. "
         "Never describe a hidden interior, rear, connection or other absent "
         "proof. An empty product_evidence list is allowed only on a context page "
         "without product imagery."

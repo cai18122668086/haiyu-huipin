@@ -480,6 +480,29 @@ def allowed_actions(
                 actions.extend(["edit_plan", "confirm_plan"])
     if _creative_reissue_blocked(job, items):
         return actions
+    from .replica_fast import SKILLS
+    from .replica_retry import reconciliation_error_codes
+
+    if (
+        job.type == JobType.REFERENCE_REMIX.value
+        and job.configuration.get("replica_session_id")
+        and job.configuration.get("settings", {}).get("reference_skill")
+        in SKILLS.values()
+    ):
+        held_codes = reconciliation_error_codes({"replica_speed": "fast"})
+        failed = [item for item in items if item.status == JobItemStatus.FAILED.value]
+        held = [item for item in failed if item.error_code in held_codes]
+        if held or job.error_code in held_codes:
+            if (
+                held and current in TERMINAL_JOB_STATUSES
+                and any(
+                    item not in held
+                    and _public_source_error(item, job) not in SOURCE_UPLOAD_MESSAGES
+                    for item in failed
+                )
+            ):
+                actions.append("retry")
+            return actions
     needs_upload = _public_source_error(job, job) in SOURCE_UPLOAD_MESSAGES or any(
         _public_source_error(item, job) in SOURCE_UPLOAD_MESSAGES for item in items
     )
