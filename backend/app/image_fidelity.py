@@ -90,7 +90,9 @@ REPLICA_CLAIMS_REVIEW_POLICY = (
     "actual candidate. List each distinct factual product claim in "
     "marketing_claims. For each claim, cite the exact feature directly visible "
     "in a product-authority photo or the corresponding seller-supplied fact "
-    "in the ORIGINAL USER REQUIREMENT. If neither supports the full claim, "
+    "in the ORIGINAL USER REQUIREMENT. For seller_fact, set evidence to "
+    "a verbatim contiguous quote from that requirement, without quotation "
+    "marks or explanation. If neither source supports the full claim, "
     "mark its authority unsupported. A style reference, generated plan, "
     "output illustration or decorative prop never substantiates a claim. "
     "A pictured bag exterior alone does not prove water repellence, capacity, "
@@ -613,7 +615,7 @@ def validate_preparation(
 
 
 def validate_review(
-    payload: object, *, audit_replica_claims: bool = False
+    payload: object, *, audit_replica_claims: bool = False, seller_facts: str = ""
 ) -> tuple[bool, list[str]]:
     Draft202012Validator(
         response_schema(REVIEW, audit_replica_claims=audit_replica_claims)
@@ -622,10 +624,16 @@ def validate_review(
     failed = [name for name in CHECKS if payload["checks"][name]["passed"] is not True]
     if payload["unresolved"] or payload["observable_defects"]:
         failed.append("unresolved_evidence")
-    if audit_replica_claims and any(
-        claim["authority"] == "unsupported" for claim in payload["marketing_claims"]
-    ):
-        failed.append("unsupported_product_claims")
+    if audit_replica_claims:
+        authority = " ".join(unicodedata.normalize("NFC", seller_facts).split())
+        for claim in payload["marketing_claims"]:
+            quoted = " ".join(unicodedata.normalize("NFC", claim["evidence"]).split())
+            if claim["authority"] == "unsupported" or (
+                claim["authority"] == "seller_fact"
+                and (not quoted or quoted not in authority)
+            ):
+                failed.append("unsupported_product_claims")
+                break
     return not failed, failed
 
 
@@ -3797,7 +3805,9 @@ class FidelityGateway:
                 if review.error_code:
                     raise ValueError("Review unavailable")
                 accepted, failed = validate_review(
-                    review.payload, audit_replica_claims=audit_replica_claims
+                    review.payload,
+                    audit_replica_claims=audit_replica_claims,
+                    seller_facts=str(context["settings"].get("instruction") or ""),
                 )
                 if technical["server_technical_checks_passed"] is not True:
                     accepted = False

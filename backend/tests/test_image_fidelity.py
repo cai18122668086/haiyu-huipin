@@ -98,6 +98,17 @@ def test_fast_replica_requires_and_checks_claim_evidence():
     assert validate_review(value, audit_replica_claims=True) == (
         False, ["unsupported_product_claims"],
     )
+    value["marketing_claims"][-1].update(
+        authority="seller_fact", evidence="Water-repellent Oxford fabric",
+    )
+    assert validate_review(value, audit_replica_claims=True) == (
+        False, ["unsupported_product_claims"],
+    )
+    assert validate_review(
+        value,
+        audit_replica_claims=True,
+        seller_facts="Material: Water-repellent Oxford fabric",
+    ) == (True, [])
 
 
 @pytest.mark.parametrize("transcription", ["モモソガ", "ちいかわ", "UNREADABLE"])
