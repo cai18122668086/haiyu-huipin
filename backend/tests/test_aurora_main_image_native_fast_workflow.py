@@ -64,7 +64,9 @@ class NativeGateway(SyntheticSuiteGateway):
         )
 
 
-def create(client, tmp_path, *, auto=True, gateway=None, concurrency=6, page_references=None):
+def create(
+    client, tmp_path, *, auto=True, gateway=None, concurrency=6, page_references=None
+):
     gateway = gateway or NativeGateway()
     state = client.app.state
     state.settings.task_runner = "tengli"
@@ -119,7 +121,9 @@ def test_native_fast_dispatches_only_the_approved_photo_per_page(client, tmp_pat
     assert len(gateway.image_calls) == 6
     for request in gateway.image_calls:
         offset = request.page_number - 1
-        assert [source.asset_id for source in request.sources] == [ids[indices[offset] - 1]]
+        assert [source.asset_id for source in request.sources] == [
+            ids[indices[offset] - 1]
+        ]
         assert references[offset]["visible_evidence"] in request.prompt
         assert request.prompt.endswith(plan["pages"][offset]["prompt"])
 

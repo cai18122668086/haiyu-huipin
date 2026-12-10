@@ -3821,6 +3821,23 @@
             "title": "Offers",
             "type": "array"
           },
+          "page_references": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/DomesticMainImagePageReference"
+                },
+                "maxItems": 6,
+                "minItems": 6,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "One uploaded reference and its visible evidence for each native-fast page.",
+            "title": "Page References"
+          },
           "product_attributes": {
             "items": {
               "type": "string"
@@ -3956,6 +3973,27 @@
           "configuration"
         ],
         "title": "DomesticMainImageJobCreate",
+        "type": "object"
+      },
+      "DomesticMainImagePageReference": {
+        "properties": {
+          "photo_index": {
+            "minimum": 1.0,
+            "title": "Photo Index",
+            "type": "integer"
+          },
+          "visible_evidence": {
+            "maxLength": 220,
+            "minLength": 1,
+            "title": "Visible Evidence",
+            "type": "string"
+          }
+        },
+        "required": [
+          "photo_index",
+          "visible_evidence"
+        ],
+        "title": "DomesticMainImagePageReference",
         "type": "object"
       },
       "DraftJobUpdate": {

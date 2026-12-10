@@ -43,7 +43,9 @@ SKILL_ID = "aurora-domestic-ecommerce-main-image-native-fast"
 PROFILE = "aurora_native_fast_identity"
 
 
-def page_reference(settings: dict[str, Any], ids: list[str], index: int) -> dict[str, str] | None:
+def page_reference(
+    settings: dict[str, Any], ids: list[str], index: int
+) -> dict[str, str] | None:
     references = settings.get("page_references")
     if references is None:
         return None
@@ -128,7 +130,9 @@ def validate_plan(plan: JobPlanRecord, job: JobRecord) -> None:
     ] != list(PAGE_ROLES):
         raise AuroraPlanningError("Native fast plan must preserve all six page duties")
     for page in pages:
-        reference = page_reference(job.configuration["settings"], ids, page["page_index"])
+        reference = page_reference(
+            job.configuration["settings"], ids, page["page_index"]
+        )
         if (
             not isinstance(page.get("prompt"), str)
             or not page["prompt"].strip()
@@ -138,7 +142,10 @@ def validate_plan(plan: JobPlanRecord, job: JobRecord) -> None:
             or hashlib.sha256(page["prompt"].encode()).hexdigest()
             != page.get("prompt_sha256")
             or page.get("dispatch_reference") != reference
-            or (reference is not None and reference["asset_id"] not in page["source_asset_ids"])
+            or (
+                reference is not None
+                and reference["asset_id"] not in page["source_asset_ids"]
+            )
         ):
             raise AuroraPlanningError("Native fast frozen prompt or references changed")
     if BundledSkillManifestValidator().validate(SKILL_ID) != payload.get(

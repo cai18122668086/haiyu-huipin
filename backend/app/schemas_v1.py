@@ -590,7 +590,9 @@ class DomesticMainImageConfiguration(BaseModel):
 
     page_references: list[DomesticMainImagePageReference] | None = Field(
         default=None, min_length=6, max_length=6,
-        description="One uploaded reference and its visible evidence for each native-fast page.",
+        description=(
+            "One uploaded reference and its visible evidence for each native-fast page."
+        ),
     )
     auto_start_after_plan: bool = True
     product_name: str = Field(min_length=1, max_length=160)
@@ -693,7 +695,9 @@ class DomesticMainImageJobCreate(JobCreateBase):
                 for ref in references
             )
         ):
-            raise ValueError("Page references require native_fast and valid uploaded photo indices")
+            raise ValueError(
+                "Page references require native_fast and valid uploaded photo indices"
+            )
         return self
 
 

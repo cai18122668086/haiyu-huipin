@@ -16,8 +16,8 @@ from typing import Any
 from PIL import Image
 from sqlalchemy import select
 
-from .aurora_main_image_planner import PAGE_ROLES
 from .aurora_main_image_native_fast import page_reference
+from .aurora_main_image_planner import PAGE_ROLES
 from .errors import ApiError
 from .models import JobAttemptRecord, JobItemRecord, JobPlanRecord, JobRecord, utc_now
 from .new_detail_skill_provider import BundledSkillManifestValidator
@@ -175,7 +175,9 @@ class FastMainImageProvider:
                 for page in plan["pages"]:
                     source_ids = page.get("source_asset_ids")
                     reference = page_reference(
-                        job.configuration["settings"], plan["product_asset_ids"], page["page_index"]
+                        job.configuration["settings"],
+                        plan["product_asset_ids"],
+                        page["page_index"],
                     )
                     if (
                         not isinstance(page.get("prompt"), str)
@@ -186,7 +188,10 @@ class FastMainImageProvider:
                         or len(set(source_ids)) != len(source_ids)
                         or not set(source_ids).issubset(plan["product_asset_ids"])
                         or page.get("dispatch_reference") != reference
-                        or (reference is not None and reference["asset_id"] not in source_ids)
+                        or (
+                            reference is not None
+                            and reference["asset_id"] not in source_ids
+                        )
                     ):
                         raise ApiError(
                             409,
@@ -396,7 +401,9 @@ class FastMainImageProvider:
             plan, page, records = self._load(request)
             sources = []
             reference = page.get("dispatch_reference")
-            source_ids = [reference["asset_id"]] if reference else page["source_asset_ids"]
+            source_ids = (
+                [reference["asset_id"]] if reference else page["source_asset_ids"]
+            )
             for key in source_ids:
                 record = records[key]
                 data = await self.storage.read_bytes(record[3])
