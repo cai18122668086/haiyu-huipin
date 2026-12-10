@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from typing import Any
 
@@ -185,6 +186,25 @@ async def retain(
     ordinal: int | None = None,
     authority_key: str | None = None,
 ) -> str:
+    # Database row locks are synchronous. Keep their acquisition and the whole
+    # transaction in one thread so another image cannot block the event loop
+    # that is completing the current storage write.
+    return await asyncio.to_thread(
+        _retain_transaction, sessions, storage, request, artifact,
+        role=role, ordinal=ordinal, authority_key=authority_key,
+    )
+
+
+def _retain_transaction(
+    sessions: Any,
+    storage: Any,
+    request: Any,
+    artifact: Any,
+    *,
+    role: str = "fidelity_candidate",
+    ordinal: int | None = None,
+    authority_key: str | None = None,
+) -> str:
     if role not in {
         "fidelity_candidate",
         "fidelity_source_cutout",
@@ -270,7 +290,7 @@ async def retain(
                 f"{request.job_item_id}:{request.attempt_id}:{receipt}:{role}".encode()
             ).hexdigest()[:32]
             key = f"{request.workspace_id}/fidelity/{scope}/{artifact.sha256}{suffix}"
-            stored = await storage.save_validated(
+            stored = asyncio.run(storage.save_validated(
                 ValidatedImage(
                     artifact.payload,
                     artifact.filename,
@@ -280,7 +300,7 @@ async def retain(
                     key,
                     artifact.sha256,
                 )
-            )
+            ))
             asset_id = new_id("asset")
             session.add(
                 AssetRecord(
@@ -334,7 +354,7 @@ async def retain(
                         )
                     )
                 if referenced is None:
-                    await storage.delete_object(
+                    asyncio.run(storage.delete_object(
                         stored.object_key, stored.object_version
-                    )
+                    ))
         raise
