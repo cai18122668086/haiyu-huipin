@@ -43,6 +43,10 @@ def proposal(count=1, screens=1):
                                     "identity and differentiated visual proof"
                                 ),
                                 "visible_copy": ["真实商品"],
+                                "product_evidence": [{
+                                    "photo_index": 1,
+                                    "visible_feature": "Red exterior in the front view",
+                                }],
                                 "forbidden_elements": (
                                     "No invented claims or source branding"
                                 ),
@@ -279,6 +283,41 @@ def test_unknown_image_outcome_blocks_resubmission(client):
     )
     assert response.status_code == 409, response.text
     assert len(gateway.images) == 1
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+def test_query_failure_recovers_only_the_original_replica_order(client, recovers):
+    class RecoveryGateway(Gateway):
+        async def edit(self, request):
+            if request.reconcile_only and recovers:
+                result = await super().edit(request)
+                return replace(result, provider_request_id='paid-once')
+            self.images.append(request)
+            return ImageCallResult(
+                outcome=ProviderOutcome.OUTCOME_UNKNOWN,
+                provider_request_id="paid-once",
+                raw_usage={"metrics": {"image_recovery": {
+                    "can_resume_original": True,
+                    "original_task_id": "paid-once",
+                }}},
+                normalized_usage={"reported": False},
+                api_latency_seconds=0.01,
+                actual_cost_micros=None,
+                error_code="IMAGE_TASK_QUERY_UNCONFIRMED",
+            )
+
+    gateway = RecoveryGateway(proposal())
+    doc = create(client, gateway)
+    job_id = confirm(client, doc)
+    assert execute(client, gateway, job_id) == ("completed" if recovers else "failed")
+    original, *recoveries = gateway.images
+    assert not original.reconcile_only
+    assert len(recoveries) == (1 if recovers else 2)
+    for resumed in recoveries:
+        assert resumed.reconcile_only and resumed.attempt_id != original.attempt_id
+        assert replace(
+            resumed, reconcile_only=False, attempt_id=original.attempt_id,
+        ) == original
 
 
 @pytest.mark.parametrize("generic", [False, True])
@@ -601,7 +640,9 @@ def test_original_default_and_native_protocol_unchanged():
     assert sys.modules[historical.__module__].protocol_binding() == V15_BINDING
 
 
-@pytest.mark.parametrize("mutate", ["overlap", "duplicate", "out_of_bounds"])
+@pytest.mark.parametrize(
+    "mutate", ["overlap", "duplicate", "out_of_bounds", "wrong_photo"],
+)
 def test_malformed_geometry_cannot_be_compiled(mutate):
     from app.errors import ApiError
 
@@ -611,13 +652,20 @@ def test_malformed_geometry_cannot_be_compiled(mutate):
     elif mutate == "duplicate":
         raw = proposal(screens=2)
         raw["references"][0]["columns"][0]["screens"][0]["end_y"] = 1000
-    else:
+    elif mutate == "out_of_bounds":
         raw["references"][0]["columns"][0]["bbox"][0] = -1
+    else:
+        screen = raw["references"][0]["columns"][0]["screens"][0]
+        screen["product_evidence"][0]["photo_index"] = 2
+    record = ("r.png", "image/png", "0" * 64, "r", 80, 90)
     with pytest.raises(ApiError):
         compile_plan(
             raw,
-            {"references": [{"asset_id": "r", "aspect_ratio": "follow-reference"}]},
-            {"r": ("r.png", "image/png", "0" * 64, "r", 80, 90)},
+            {
+                "references": [{"asset_id": "r", "aspect_ratio": "follow-reference"}],
+                "product_asset_ids": ["p"],
+            },
+            {"r": record, "p": record},
             "doc",
             "ws",
             "1" * 64,

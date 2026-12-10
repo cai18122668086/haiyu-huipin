@@ -39,7 +39,7 @@ def _object(properties: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def response_schema(count: int) -> dict[str, Any]:
+def response_schema(count: int, product_count: int) -> dict[str, Any]:
     short = {"type": "string", "minLength": 1, "maxLength": 1200}
     screen = _object(
         {
@@ -48,6 +48,17 @@ def response_schema(count: int) -> dict[str, Any]:
             "visual_plan": {"type": "string", "minLength": 20, "maxLength": 2000},
             "visible_copy": {"type": "array", "items": short, "maxItems": 16},
             "forbidden_elements": short,
+            "product_evidence": {
+                "type": "array",
+                "maxItems": 8,
+                "uniqueItems": True,
+                "items": _object({
+                    "photo_index": {
+                        "type": "integer", "minimum": 1, "maximum": product_count,
+                    },
+                    "visible_feature": short,
+                }),
+            },
         }
     )
     column = _object(
@@ -121,9 +132,10 @@ def compile_plan(
     content_hash: str,
 ) -> dict[str, Any]:
     """Validate geometry and completeness, without manufacturing a visual verdict."""
-    if not Draft202012Validator(response_schema(len(values["references"]))).is_valid(
-        raw
-    ):
+    schema = response_schema(
+        len(values["references"]), len(values["product_asset_ids"])
+    )
+    if not Draft202012Validator(schema).is_valid(raw):
         raise ApiError(
             502, "FAST_REPLICA_PLAN_INVALID", "快速方案不完整，未启动生图，请重试分析。"
         )
@@ -190,6 +202,15 @@ def compile_plan(
                         "bbox": bbox,
                         "canvas": canvas,
                         **screen,
+                        "product_evidence": [
+                            {
+                                "asset_id": values["product_asset_ids"][
+                                    evidence["photo_index"] - 1
+                                ],
+                                "visible_feature": evidence["visible_feature"],
+                            }
+                            for evidence in screen["product_evidence"]
+                        ],
                     }
                 )
                 top = bottom
@@ -230,6 +251,17 @@ def image_prompt(plan: dict[str, Any], unit: dict[str, Any]) -> str:
         "Build a new scene and composition for the user's product; never simply swap "
         "the product in the original scene."
     )
+    product_evidence = ""
+    if "product_evidence" in unit:
+        product_evidence = (
+            "\nAPPROVED_PRODUCT_EVIDENCE="
+            + json.dumps(unit["product_evidence"], ensure_ascii=False)
+            + "\nUse IMAGE_BINDINGS to identify each original by asset ID and role. "
+            "Show only the product "
+            "view and details supported by those photos. Do not invent an interior, "
+            "back, connection or accessory from the benchmark. An empty evidence "
+            "list means this is a context or typography page with no product depiction."
+        )
     return (
         "Create exactly ONE finished ecommerce screen at "
         f"{unit['canvas'][0]}x{unit['canvas'][1]}, high quality. "
@@ -255,6 +287,7 @@ def image_prompt(plan: dict[str, Any], unit: dict[str, Any]) -> str:
             },
             ensure_ascii=False,
         )
+        + product_evidence
         + "\nPreserve real product shape, material, colors and readable "
         "physical marks. "
         "Only user facts and readable product originals support claims. Never "
@@ -316,6 +349,19 @@ async def analyse(
         (skill_root / "references" / name).read_text(encoding="utf-8")
         for name in chapters
     )
+    system += (
+        "\nFor each screen, product_evidence lists the one-based positions within "
+        "the products array and the specific features actually visible in those "
+        "originals. Benchmark images establish composition, layout and page "
+        "function only. Before writing each screen, compare its planned proof "
+        "with the originals. If a requested reference angle or detail is absent, "
+        "express the same buyer question using visible exterior evidence or a "
+        "context/typography treatment using confirmed facts only. Never infer "
+        "a rear view, interior, attachment, included accessory or literal print "
+        "from the benchmark or a visual guess. Use an empty product_evidence list "
+        "only for screens that show no product. The page duty, proposed scene, "
+        "copy and proof must agree with the actual product evidence."
+    )
     result = await gateway.plan(
         PlannerRequest(
             workspace_id=workspace_id,
@@ -340,7 +386,9 @@ async def analyse(
                         "products": values["product_asset_ids"],
                         "references": values["references"],
                         "source_bindings": source_binding(values, records),
-                        "response_schema": response_schema(len(values["references"])),
+                        "response_schema": response_schema(
+                            len(values["references"]), len(values["product_asset_ids"])
+                        ),
                     },
                     ensure_ascii=False,
                 ),

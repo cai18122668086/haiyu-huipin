@@ -17,6 +17,9 @@ PREPARATION_FAILED_MESSAGE = (
 )
 SUBJECT_UNCLEAR = "SOURCE_PRODUCT_UNCLEAR"
 PRINT_UNREADABLE = "SOURCE_PRINT_UNREADABLE"
+MODEL_PRINT_JOB_TYPES = frozenset(
+    {"creative_image", "domestic_main_image", "reference_remix"}
+)
 DETAIL_UNCLEAR = "SOURCE_DETAIL_UNCLEAR"
 SOURCE_UPLOAD_MESSAGES = {
     DETAIL_UNCLEAR: "原图里看不清这处商品细节，这一项已停止生成。请上传商品全图，"
@@ -273,6 +276,7 @@ def retained_metrics(raw_usage: object) -> dict[str, Any]:
                 and len(value) <= 255
             )
             or (key == "print_verification" and value == "original_rgb_exact")
+            or (key == "source_print_review" and value == "visual")
             or (
                 key == "planner_http_status" and type(value) is int
                 and 100 <= value <= 599
