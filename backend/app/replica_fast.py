@@ -209,13 +209,18 @@ def compile_plan(
                     # a product view or claim the seller has not supplied.
                     screen = {
                         **screen,
+                        "exterior_fallback": True,
                         "page_duty": "Show the product's photographed exterior.",
                         "visual_plan": (
-                            "Match the benchmark's visual hierarchy and spacing. "
-                            "Use the uploaded angle and listed details. "
+                            "Show the uploaded angle with complete product shape "
+                            "or use a close-up of a visible feature. Keep reference "
+                            "colors, graphic hierarchy and spacing where compatible. "
                             "For an empty evidence list, follow the benchmark's "
-                            "background composition without a product depiction. "
-                            "Avoid claims and reconstruction of unseen views."
+                            "background composition without a product depiction."
+                        ),
+                        "forbidden_elements": (
+                            "No products or accessories borrowed from the benchmark, "
+                            "invented construction, unsupported claims or unseen views."
                         ),
                         "visible_copy": [],
                     }
@@ -272,6 +277,13 @@ def image_prompt(plan: dict[str, Any], unit: dict[str, Any]) -> str:
         "Build a new scene and composition for the user's product; never simply swap "
         "the product in the original scene."
     )
+    if unit.get("exterior_fallback"):
+        method = (
+            "APPROVED EXTERIOR FALLBACK. The photographed exterior or context "
+            "layout replaces the benchmark's unsupported product view and framing. "
+            "Use the reference for compatible graphic style and geometry only. "
+            "Follow the approved visual_plan for product placement and crop."
+        )
     product_evidence = ""
     if "product_evidence" in unit:
         product_evidence = (

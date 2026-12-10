@@ -392,7 +392,7 @@ def test_replica_reconciliation_reuses_frozen_original_photo_request(client):
                 }
             else:
                 assert request.planning_profile == REVIEW
-                assert "replica-claims-review-v1" in request.idempotency_key
+                assert "replica-claims-review-v2" in request.idempotency_key
                 payload = {
                     "checks": {
                         name: {"passed": True, "evidence": "visible match"}
@@ -761,6 +761,7 @@ def test_unseen_benchmark_proof_cannot_enter_the_frozen_generation_prompt(client
     screen["reference_proof_visible"] = False
     screen["visual_plan"] = "Draw the previously unseen interior of the product"
     screen["visible_copy"] = ["Guaranteed 30 L capacity"]
+    screen["forbidden_elements"] = "No full backpack hero. Only the side-pocket macro."
     gateway = Gateway(raw)
     doc = create(client, gateway)
     job_id = confirm(client, doc)
@@ -768,6 +769,8 @@ def test_unseen_benchmark_proof_cannot_enter_the_frozen_generation_prompt(client
     (image,) = gateway.images
     assert "Guaranteed 30 L" not in image.prompt
     assert "previously unseen interior" not in image.prompt
+    assert "No full backpack hero" not in image.prompt
+    assert "APPROVED EXTERIOR FALLBACK" in image.prompt
     assert "Red front exterior" in image.prompt
 
 

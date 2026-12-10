@@ -84,7 +84,7 @@ PHYSICAL_REVIEW_POLICY = (
 )
 DETAIL_REVIEW_VERSION = "garment-pose-review-v2"
 GARMENT_REVIEW_VERSION = "garment-count-review-v1"
-REPLICA_CLAIMS_REVIEW_VERSION = "replica-claims-review-v1"
+REPLICA_CLAIMS_REVIEW_VERSION = "replica-claims-review-v2"
 REPLICA_CLAIMS_REVIEW_POLICY = (
     "Read every seller-facing headline, badge, icon caption and footer in the "
     "actual candidate. List each distinct factual product claim in "
@@ -99,6 +99,10 @@ REPLICA_CLAIMS_REVIEW_POLICY = (
     "hidden pockets or included accessories. Physical product print and "
     "generic mood or scene labels are not factual product claims. Return an "
     "empty list only when the candidate has no factual marketing claims."
+    " For an APPROVED EXTERIOR FALLBACK, evaluate the product placement and "
+    "crop against the approved visual_plan. The benchmark's missing view "
+    "and framing no longer apply. Still check visible product details and "
+    "the compatible graphic style."
 )
 GARMENT_REVIEW_POLICY = (
     "GARMENT COUNT REVIEW V1. When editing or wearing a referenced garment, "
