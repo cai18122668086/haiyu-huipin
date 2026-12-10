@@ -421,17 +421,19 @@ def test_invalid_selection_geometry_is_corrected_with_the_original_sources():
     assert len(gateway.edits) == 1
 
 
+@pytest.mark.parametrize("job_type", ["creative_image", "reference_remix"])
+@pytest.mark.parametrize("first_read", [["UNREADABLE"], ["モモンガ", "UNREADABLE"]])
 @pytest.mark.parametrize("focused_matches", [True, False, None])
-def test_creative_print_check_uses_new_evidence_and_remains_fail_closed(
-    focused_matches,
+def test_source_print_check_uses_new_evidence_and_remains_fail_closed(
+    job_type, first_read, focused_matches,
 ):
     from app.provider_diagnostics import retained_metrics
 
-    class CreativeGuard(ScopedFidelity):
+    class PrintGuard(ScopedFidelity):
         def _context(self, call):
-            return {"job_type": "creative_image", "settings": {"instruction": "换背景"}}
+            return {"job_type": job_type, "settings": {"instruction": "换背景"}}
 
-    class CreativeGateway(Gateway):
+    class PrintGateway(Gateway):
         async def plan(self, call):
             result = await super().plan(call)
             if call.planning_profile == PREPARE:
@@ -444,7 +446,7 @@ def test_creative_print_check_uses_new_evidence_and_remains_fail_closed(
                 and call.idempotency_key.endswith(":source")
                 and focused_matches is not None
             ):
-                result.payload["text_runs"] = ["モモンガ", "UNREADABLE"]
+                result.payload["text_runs"] = first_read
             if (
                 call.planning_profile == READBACK
                 and call.idempotency_key.endswith(":source-physical-print-regions")
@@ -453,8 +455,8 @@ def test_creative_print_check_uses_new_evidence_and_remains_fail_closed(
                 result.payload["text_runs"] = ["another product"]
             return result
 
-    gateway = CreativeGateway()
-    result = asyncio.run(CreativeGuard(gateway, None, None).edit(request(gateway)))
+    gateway = PrintGateway()
+    result = asyncio.run(PrintGuard(gateway, None, None).edit(request(gateway)))
     readbacks = [
         call for call in gateway.plans if call.planning_profile == READBACK
     ]
@@ -513,9 +515,15 @@ def test_bound_main_image_reviews_only_one_page_and_its_source():
             "main_image_speed": "native_fast",
             "page_references": [{"photo_index": 1}],
             "instruction": "Show an unrelated angle on another page",
+            "scenes": ["Show installation on page three"],
+            "selling_points": ["Unrelated proof on another page"],
         },
     }
-    evidence = replace(item.sources[0], asset_id="derived-source-evidence", source_role="product_detail")
+    evidence = replace(
+        item.sources[0],
+        asset_id="derived-source-evidence",
+        source_role="product_detail",
+    )
 
     async def audit():
         response = await gateway.edit(item)
@@ -528,7 +536,9 @@ def test_bound_main_image_reviews_only_one_page_and_its_source():
     review_context = json.loads(planner_request.product_information[0])
     assert "this standalone square" in planner_request.system_prompt
     assert "unrelated angle" not in planner_request.system_prompt
+    assert list(review_context["settings"]) == ["instruction"]
     assert "clean pair seam" not in review_context["instruction"]
+    assert "each panel" not in review_context["instruction"]
     assert review_context["generation_contract"] == item.prompt
     assert [source.asset_id for source in planner_request.sources] == [
         "product", "derived-source-evidence", "candidate"
@@ -1440,6 +1450,31 @@ def test_suite_reuses_only_identical_audited_source_pixels_and_never_fishes_fail
         assert gateway.edits == []
 
 
+@pytest.mark.parametrize("tight_extracts", [True, False])
+def test_unclear_first_extraction_tries_tighter_source_before_dispatch(
+    monkeypatch, tight_extracts
+):
+    from app import source_pixels
+
+    attempts = []
+
+    def extraction(sources, preparation, model, *, tight_context=False):
+        attempts.append(tight_context)
+        if not tight_context or not tight_extracts:
+            raise source_pixels.SourceForegroundUnclear("No connected product")
+        return pixel_extraction(sources, preparation, model)
+
+    monkeypatch.setattr(source_pixels, "extract_layers", extraction)
+    gateway = PixelGateway()
+    result = asyncio.run(PixelGuard(gateway, None, None).edit(request(gateway)))
+
+    assert attempts == [False, True]
+    matte_calls = [plan for plan in gateway.plans if plan.planning_profile == MATTE]
+    assert len(matte_calls) == int(tight_extracts)
+    assert len(gateway.edits) == int(tight_extracts)
+    assert result.error_code == (None if tight_extracts else "SOURCE_PRODUCT_UNCLEAR")
+
+
 @pytest.mark.parametrize("second_pass", [True, False])
 @pytest.mark.parametrize("use_alternate", [True, False])
 def test_one_changed_source_mask_is_reaudited_before_any_image(
@@ -1543,7 +1578,7 @@ def test_empty_foreground_and_inspection_failure_have_distinct_recovery(
 ):
     from app.source_pixels import SourceForegroundUnclear
 
-    def extract(*args):
+    def extract(*args, tight_context=False):
         if photo_problem:
             raise SourceForegroundUnclear("No reliable foreground")
         raise OSError("Model file unavailable")

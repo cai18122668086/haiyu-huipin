@@ -18,6 +18,7 @@ import weakref
 from collections import Counter
 from copy import deepcopy
 from dataclasses import replace
+from functools import partial
 from io import BytesIO
 from itertools import accumulate
 from typing import Any
@@ -56,6 +57,7 @@ class SourcePhotoUnusable(ValueError):
 PREPARE = "image_fidelity_prepare"
 REVIEW = "image_fidelity_review"
 READBACK = "image_fidelity_readback"
+FOCUSED_PRINT_JOB_TYPES = frozenset({"creative_image", "reference_remix"})
 MATTE = "image_fidelity_matte"
 MATTE_REVIEW_GROUP_BYTES = 16 * 1024 * 1024
 BACKGROUND = "image_fidelity_background"
@@ -1103,7 +1105,7 @@ class FidelityGateway:
                     and local_recolor_enabled(context, original_sources)
                 )
                 offer_print_geometry = (
-                    context["job_type"] == "creative_image"
+                    context["job_type"] in FOCUSED_PRINT_JOB_TYPES
                     and not (
                         source_pixels_enabled and source_pixels_enabled_for(context)
                     )
@@ -1408,22 +1410,31 @@ class FidelityGateway:
             # Do not re-review identical failed pixels on another suite item.
             # Keep an uncertain inspection distinct from a verified unusable photo.
             self._mattes[key] = None
-            async def extract(**options: Any) -> tuple[Any, ...]:
+            extract = partial(
+                source_pixels.extract_layers, original_sources, preparation,
+                self.wrapped.image_fidelity_source_model_path,
+            )
+
+            async def extract_tight() -> tuple[Any, ...]:
                 try:
-                    return await asyncio.to_thread(
-                        source_pixels.extract_layers, original_sources, preparation,
-                        self.wrapped.image_fidelity_source_model_path, **options,
-                    )
+                    return await asyncio.to_thread(extract, tight_context=True)
                 except source_pixels.SourceForegroundUnclear as exc:
                     self._mattes[key] = SUBJECT_UNCLEAR
                     raise SourcePhotoUnusable(SUBJECT_UNCLEAR) from exc
 
+            used_tight_context = False
             if inherited_layers is not None:
                 layers = inherited_layers
             elif extracted_layer is not None:
                 layers = (extracted_layer,)
             else:
-                layers = await extract()
+                try:
+                    layers = await asyncio.to_thread(extract)
+                except source_pixels.SourceForegroundUnclear:
+                    # A closer view keeps the entire approved source box while
+                    # removing peripheral scenery from segmentation.
+                    layers = await extract_tight()
+                    used_tight_context = True
             mask_audits: list[dict[str, Any]] = []
             for mask_review in range(2):
                 previews = []
@@ -1608,7 +1619,7 @@ class FidelityGateway:
                             raise
                 if inherited_layers is not None:
                     raise ValueError("Inherited source layer failed visual acceptance")
-                alternate = await extract(tight_context=True)
+                alternate = layers if used_tight_context else await extract_tight()
                 if alternate == layers:
                     self._mattes[key] = SUBJECT_UNCLEAR
                     raise SourcePhotoUnusable(SUBJECT_UNCLEAR)
@@ -1885,18 +1896,6 @@ class FidelityGateway:
                         ),
                     )
                     plans.append(source_readback)
-                    if (
-                        not source_readback.error_code
-                        and Draft202012Validator(response_schema(READBACK)).is_valid(
-                            source_readback.payload
-                        )
-                        and source_readback.payload["text_runs"]
-                        and all(
-                            t.strip().upper() == "UNREADABLE"
-                            for t in source_readback.payload["text_runs"]
-                        )
-                    ):
-                        raise SourcePhotoUnusable(PRINT_UNREADABLE)
                     verified = verify_source_print(source_readback, preparation)
                     if (
                         not verified
@@ -1911,7 +1910,7 @@ class FidelityGateway:
                                 }
                             )
                         )
-                        and context["job_type"] == "creative_image"
+                        and context["job_type"] in FOCUSED_PRINT_JOB_TYPES
                         and all(
                             region.get("print_regions")
                             for region in preparation["selected_regions"]
@@ -3475,7 +3474,6 @@ class FidelityGateway:
             context = {
                 **context,
                 "settings": {
-                    **context["settings"],
                     "instruction": (
                         "Review this standalone square against its one approved "
                         "photo and the supplied generation contract for this page. "
@@ -3531,18 +3529,17 @@ class FidelityGateway:
                 "schema": response_schema(REVIEW),
                 "instruction": "Compare candidate against original authority, "
                 "including each selected design and exact visible physical text. "
-                "For native_pair or marketing_canvas, the generation contract "
-                "determines "
-                "which permitted source products appear in each panel. The "
-                "source selection is the authority pool, not a requirement to "
-                "show all products in every module. "
                 + (
                     "Inspect the one standalone page and its exact approved copy. "
                     "Use its approved photo as visual authority. Crops and "
                     "pixel-proof panels are evidence from the same photo. "
                     if bound_page
-                    else "Inspect both approved modules, their exact copy "
-                    "and the clean pair seam. "
+                    else "For native_pair or marketing_canvas, the generation "
+                    "contract determines which permitted source products appear "
+                    "in each panel. The source selection is the authority pool, "
+                    "not a requirement to show all products in every module. "
+                    "Inspect both approved modules, their exact copy and the "
+                    "clean pair seam. "
                 )
                 + "An explicitly approved macro module must show its requested "
                 "original connection/detail crop, rather than a tiny whole "
@@ -3611,6 +3608,7 @@ class FidelityGateway:
                     original_sources + views + (review_source,),
                     review_context,
                     suffix=f":{attempt + 1}"
+                    + (":standalone-page-v2" if bound_page else "")
                     + (":comparison-crop-v2" if comparison_crops else "")
                     + (f":{DETAIL_REVIEW_VERSION}" if views else ""),
                 )
