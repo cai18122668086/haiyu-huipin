@@ -173,6 +173,7 @@ def _wire(row: ReplicaDocumentRecord) -> dict:
                 "_product_fetch_attempt",
                 "_fast_plan",
                 "_fast_analysis_receipt",
+                "_fast_product_evidence",
                 "_fast_invocations",
             }
         },
