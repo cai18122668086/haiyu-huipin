@@ -18,6 +18,7 @@ from app.image_fidelity import (
     MATTE,
     PREPARE,
     READBACK,
+    REVIEW,
     FidelityGateway,
     readback_matches,
     selection_constraint,
@@ -656,8 +657,10 @@ def test_rejected_or_malformed_review_never_regenerates(malformed, review_calls)
     assert audited.retained.sha256 == gateway.artifact.sha256
     assert result.actual_cost_micros == 10 + 2 * (2 + review_calls)
     assert len({p.idempotency_key for p in gateway.plans}) == len(gateway.plans)
-    assert gateway.edits[0].sources[0].payload == request(gateway).sources[0].payload
-    assert gateway.edits[0].sources[1].source_role == "product_detail"
+    assert gateway.edits[0].sources == request(gateway).sources
+    assert any(
+        source.source_role == "product_detail" for source in gateway.plans[-1].sources
+    )
 
 
 def test_reconciliation_keeps_original_request_and_no_preparation():
@@ -670,7 +673,7 @@ def test_reconciliation_keeps_original_request_and_no_preparation():
     assert gateway.plans == []
 
 
-def test_new_guard_reconciliation_reconstructs_frozen_prompt_and_crops():
+def test_new_guard_reconciliation_reuses_frozen_prompt_and_original_sources():
     gateway = Gateway(outcome=ProviderOutcome.OUTCOME_UNKNOWN)
     audited = ScopedFidelity(gateway, None, None)
     original = request(gateway)
@@ -963,6 +966,7 @@ def test_durable_binding_and_private_candidate_survive_restart(client):
 
 class PixelGateway(Gateway):
     image_fidelity_source_pixels_enabled = True
+    image_fidelity_source_compositing_enabled = True
     image_fidelity_source_model_path = None
 
     async def plan(self, call):
@@ -1054,6 +1058,76 @@ def pixel_extraction(sources, preparation, model):
     with Image.open(BytesIO(sources[0].payload)) as im:
         layer = artifact(im.convert("RGBA"), "source-original.png")
     return (PixelLayer(layer, sources[0].asset_id, sources[0].sha256, (0, 0, 40, 40)),)
+
+
+@pytest.mark.parametrize(("job_type", "settings"), [
+    ("product_image", {"task_type": "scene_main"}),
+    ("product_image", {"task_type": "white_background"}),
+    ("creative_image", {"instruction": "换背景，保留商品"}),
+    ("reference_remix", {"instruction": "换背景，保留商品"}),
+    ("domestic_main_image", {"main_image_speed": "native_fast",
+                             "page_references": [{"photo_index": 1}],
+                             "instruction": "Requirement for another page"}),
+    ("amazon_visual_suite", {}),
+    ("detail_pack", {}),
+])
+def test_model_rendering_is_default_even_with_source_pixel_tools_available(
+    monkeypatch, job_type, settings,
+):
+    class ModelGateway(Gateway):
+        image_fidelity_source_pixels_enabled = True
+
+    class DirectGuard(ScopedFidelity):
+        def _context(self, call):
+            return {"job_type": job_type, "settings": settings}
+
+    def must_not_segment(*args, **kwargs):
+        pytest.fail("Model-rendered inputs should never require local segmentation")
+
+    monkeypatch.setattr("app.source_pixels.extract_layers", must_not_segment)
+    gateway = ModelGateway(outcome=ProviderOutcome.OUTCOME_UNKNOWN)
+    guard = DirectGuard(gateway, None, None)
+    guard._native_pair = job_type == "detail_pack"
+    original = request(gateway)
+    if job_type == "reference_remix":
+        assert asyncio.run(guard.prepare_source_identity(original)) == {
+            "enabled": False, "calls": [],
+        }
+
+    result = asyncio.run(guard.edit(original))
+
+    assert result.outcome == ProviderOutcome.OUTCOME_UNKNOWN
+    assert guard.frozen["pixel_recipe"] is None
+    assert len(gateway.edits) == 1
+    assert gateway.edits[0].sources == original.sources
+    assert [plan.planning_profile for plan in gateway.plans] == [PREPARE, READBACK]
+    assert "Requirement for another page" not in gateway.edits[0].prompt
+
+
+def test_model_rendered_scene_delivers_the_reviewed_provider_artifact():
+    class ModelGateway(Gateway):
+        image_fidelity_source_pixels_enabled = True
+
+        async def plan(self, call):
+            result = await super().plan(call)
+            if call.planning_profile == REVIEW:
+                return replace(result, payload=review())
+            return result
+
+    class SceneGuard(ScopedFidelity):
+        def _context(self, call):
+            return {
+                "job_type": "product_image",
+                "settings": {"task_type": "scene_main"},
+            }
+
+    gateway = ModelGateway()
+    original = request(gateway)
+    result = asyncio.run(SceneGuard(gateway, None, None).edit(original))
+
+    assert result.outcome == ProviderOutcome.SUCCEEDED
+    assert result.artifact is gateway.artifact
+    assert gateway.edits[0].sources == original.sources
 
 
 @pytest.mark.parametrize("instruction", [
@@ -1641,6 +1715,7 @@ def test_source_pixel_reconciliation_reuses_frozen_wire_prompt_and_mattes(monkey
     sent = gateway.edits[0]
     restarted = PixelGuard(gateway, None, None)
     restarted.frozen, restarted.evidence = guard.frozen, guard.evidence
+    gateway.image_fidelity_source_compositing_enabled = False
 
     def must_not_run(*args, **kwargs):
         raise AssertionError(

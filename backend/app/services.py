@@ -46,7 +46,12 @@ from .models import (
     WorkspaceLimitRecord,
     utc_now,
 )
-from .provider_diagnostics import SOURCE_UPLOAD_MESSAGES, public_failure_message
+from .provider_diagnostics import (
+    PREPARATION_FAILED,
+    SOURCE_UPLOAD_MESSAGES,
+    SUBJECT_UNCLEAR,
+    public_failure_message,
+)
 from .schemas_v1 import (
     AssetResponse,
     CostSummary,
@@ -376,10 +381,34 @@ def require_creative_reconciled(session: Session, job: JobRecord) -> None:
         )
 
 
+def _public_source_error(record: JobRecord | JobItemRecord) -> str | None:
+    code = getattr(record, "error_code", None)
+    fidelity = (getattr(record, "error_details", None) or {}).get("image_fidelity")
+    if (
+        code == SUBJECT_UNCLEAR
+        and isinstance(fidelity, Mapping)
+        and fidelity.get("preparation_stage") == "source_matte"
+        and fidelity.get("image_requests") == 0
+    ):
+        # An earlier local mask failed before any supplier image was ordered.
+        # New attempts can send the original photo to the image model.
+        return PREPARATION_FAILED
+    return code
+
+
+def _job_failure_message(record: JobRecord | JobItemRecord) -> str | None:
+    code = _public_source_error(record)
+    if code != record.error_code:
+        return "旧版抠图检查未通过，可以用原素材重试。"
+    return public_failure_message(code, record.error_message, record.error_details)
+
+
 def require_usable_retry_sources(
     job: JobRecord, items: Sequence[JobItemRecord], selected: set[str] | None = None,
 ) -> None:
-    affected = [item for item in items if item.error_code in SOURCE_UPLOAD_MESSAGES]
+    affected = [
+        item for item in items if _public_source_error(item) in SOURCE_UPLOAD_MESSAGES
+    ]
     if (
         selected is not None
         and affected
@@ -392,7 +421,7 @@ def require_usable_retry_sources(
         )
     ):
         return
-    code = affected[0].error_code if affected else job.error_code
+    code = _public_source_error(affected[0] if affected else job)
     if code and code in SOURCE_UPLOAD_MESSAGES:
         raise ApiError(409, code, SOURCE_UPLOAD_MESSAGES[code])
 
@@ -440,8 +469,8 @@ def allowed_actions(
                 actions.extend(["edit_plan", "confirm_plan"])
     if _creative_reissue_blocked(job, items):
         return actions
-    needs_upload = getattr(job, "error_code", None) in SOURCE_UPLOAD_MESSAGES or any(
-        item.error_code in SOURCE_UPLOAD_MESSAGES for item in items
+    needs_upload = _public_source_error(job) in SOURCE_UPLOAD_MESSAGES or any(
+        _public_source_error(item) in SOURCE_UPLOAD_MESSAGES for item in items
     )
     if current in {
         JobStatus.PARTIAL,
@@ -450,7 +479,7 @@ def allowed_actions(
     } and _amazon_review_retry_is_available(job) and (
         not needs_upload or any(
             item.status == JobItemStatus.FAILED.value and item.error_code
-            and item.error_code not in SOURCE_UPLOAD_MESSAGES
+            and _public_source_error(item) not in SOURCE_UPLOAD_MESSAGES
             and not item.error_code.endswith("SEQUENCE_HALTED")
             for item in items
         )
@@ -659,10 +688,8 @@ def job_detail_response(session: Session, job: JobRecord) -> JobDetailResponse:
         retry_of_job_id=job.retry_of_job_id,
         retry_scope=job.retry_scope,
         state_version=job.state_version,
-        error_code=job.error_code,
-        error_message=public_failure_message(
-            job.error_code, job.error_message, job.error_details
-        ),
+        error_code=_public_source_error(job),
+        error_message=_job_failure_message(job),
         error_details=job.error_details,
         api_request_count=job.api_request_count,
         cancel_requested_at=job.cancel_requested_at,
@@ -678,10 +705,8 @@ def job_detail_response(session: Session, job: JobRecord) -> JobDetailResponse:
                 stage=item.stage,
                 quality=item.quality,
                 result_source=item.result_source,
-                error_code=item.error_code,
-                error_message=public_failure_message(
-                    item.error_code, item.error_message, item.error_details
-                ),
+                error_code=_public_source_error(item),
+                error_message=_job_failure_message(item),
                 error_details=item.error_details,
                 started_at=item.started_at,
                 finished_at=item.finished_at,

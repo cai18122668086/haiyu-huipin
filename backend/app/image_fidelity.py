@@ -749,6 +749,12 @@ class FidelityGateway:
     def __getattr__(self, name: str) -> Any:
         return getattr(self.wrapped, name)
 
+    @property
+    def _source_compositing_enabled(self) -> bool:
+        return bool(
+            getattr(self.wrapped, "image_fidelity_source_compositing_enabled", False)
+        )
+
     async def edit_native(self, request: Any, parent: Any, *, token: str) -> Any:
         """Bind an already-authorized signed child to its exact durable parent.
 
@@ -1107,7 +1113,8 @@ class FidelityGateway:
                 offer_print_geometry = (
                     context["job_type"] in FOCUSED_PRINT_JOB_TYPES
                     and not (
-                        source_pixels_enabled and source_pixels_enabled_for(context)
+                        self._source_compositing_enabled
+                        and source_pixels_enabled_for(context)
                     )
                 )
                 preparation_schema = response_schema(
@@ -1682,7 +1689,7 @@ class FidelityGateway:
                 bool(frozen.get("pixel_recipe"))
                 if frozen is not None
                 else not request.reconcile_only
-                and getattr(self.wrapped, "image_fidelity_source_pixels_enabled", False)
+                and self._source_compositing_enabled
                 and (self._native_pair or source_pixels.enabled_for(context))
             )
             if frozen is not None:
@@ -2566,10 +2573,23 @@ class FidelityGateway:
                             # This projection authorizes a plain white plate. The
                             # existing format image already supplies those pixels.
                             pixel_recipe["local_white_background"] = True
+                use_original_references = not self._source_compositing_enabled
+                page_has_approved_reference = (
+                    context["job_type"] == "domestic_main_image"
+                    and bool(context["settings"].get("page_references"))
+                )
+                user_instruction = str(context["settings"].get("instruction", ""))
+                if use_original_references and page_has_approved_reference:
+                    # The approved page prompt already scopes the suite requirements.
+                    user_instruction = ""
                 prepared_prompt = (
                     request.prompt
-                    + "\nORIGINAL USER REQUIREMENT (overrides generated plans): "
-                    + str(context["settings"].get("instruction", ""))
+                    + (
+                        "\nORIGINAL USER REQUIREMENT (overrides generated plans): "
+                        + user_instruction
+                        if user_instruction or not use_original_references
+                        else ""
+                    )
                     + "\n"
                     + operation_policy(context)
                     + "\nSOURCE_SELECTION="
@@ -2685,12 +2705,17 @@ class FidelityGateway:
                         "pixel_recipe": pixel_recipe,
                         "source_recolor_recipe": recolor_recipe,
                         "prompt": prepared_prompt,
+                        "use_original_references": use_original_references,
                     },
                 )
             if frozen is not None:
                 request = replace(
                     request,
-                    sources=edited_sources,
+                    sources=(
+                        original_sources
+                        if frozen.get("use_original_references")
+                        else edited_sources
+                    ),
                     prompt=frozen["prompt"],
                 )
                 if pixel_recipe is not None:
@@ -2941,7 +2966,7 @@ class FidelityGateway:
                     error_code="IMAGE_FIDELITY_COMPOSITION_FAILED",
                     error_message="原图保真合成未完成，未交付；原生图回执已保留。",
                 )
-        review_sources = edited_sources if pixel_recipe is not None else request.sources
+        review_sources = edited_sources
         review_request = (
             replace(request, prompt=frozen["prompt"])
             if pixel_recipe is not None and frozen is not None
@@ -3205,9 +3230,9 @@ class FidelityGateway:
         plans: list[Any] = []
         try:
             context = self._context(request)
-            if not getattr(
-                self.wrapped, "image_fidelity_source_pixels_enabled", False
-            ) or not source_pixels.enabled_for(context):
+            if not self._source_compositing_enabled or not source_pixels.enabled_for(
+                context
+            ):
                 return {"enabled": False, "calls": []}
             if any(
                 hashlib.sha256(s.payload).hexdigest() != s.sha256

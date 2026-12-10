@@ -248,7 +248,8 @@ def test_source_preserving_planning_receives_real_render_capabilities(enabled):
         api_key="offline", base_url="https://primary.offline.invalid/",
         planner_model="analysis-model", image_model="image-model", transport=transport,
     )
-    gateway.image_fidelity_source_pixels_enabled = enabled
+    gateway.image_fidelity_source_pixels_enabled = True
+    gateway.image_fidelity_source_compositing_enabled = enabled
     asyncio.run(gateway.plan(request("amazon_visual_suite_fast")))
     texts = [c["text"] for c in transport.calls[0]["payload"]["messages"][1]["content"]
              if c["type"] == "text"]

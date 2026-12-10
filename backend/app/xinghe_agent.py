@@ -2343,6 +2343,7 @@ class TengliOpenAICompatibleGateway:
         self.image_fidelity_matte_model = ""
         self.image_fidelity_font_path = Path("/app/fonts/NotoSansCJKsc-Regular.otf")
         self.image_fidelity_source_pixels_enabled = False
+        self.image_fidelity_source_compositing_enabled = False
         self.image_fidelity_source_model_path = Path("/app/models/u2net.onnx")
         self.timeout_seconds = timeout_seconds
         self.planner_timeout_seconds = planner_timeout_seconds
@@ -2599,7 +2600,7 @@ class TengliOpenAICompatibleGateway:
             ],
             "response_format": _planner_response_format(request),
         }
-        if self.image_fidelity_source_pixels_enabled and request.planning_profile in {
+        if self.image_fidelity_source_compositing_enabled and request.planning_profile in {
             "amazon_visual_suite", "amazon_visual_suite_fast",
             "aurora_domestic_detail", "aurora_domestic_campaign_completion",
             "aurora_domestic_modules_completion", "aurora_domestic_plan_repair",
@@ -3841,6 +3842,10 @@ def build_tengli_gateway(settings: Settings) -> TengliOpenAICompatibleGateway:
     gateway.image_fidelity_matte_model = settings.image_fidelity_matte_model
     gateway.image_fidelity_font_path = settings.image_fidelity_font_path
     gateway.image_fidelity_source_pixels_enabled = settings.image_fidelity_source_pixels_enabled
+    gateway.image_fidelity_source_compositing_enabled = (
+        settings.image_fidelity_source_pixels_enabled
+        and settings.image_fidelity_source_compositing_enabled
+    )
     gateway.image_fidelity_source_model_path = settings.image_fidelity_source_model_path
     return gateway
 

@@ -133,6 +133,36 @@ def test_unusable_photo_exposes_reupload_message_and_blocks_same_input_reissue(c
         assert SUBJECT_UNCLEAR in response.text
 
 
+def test_legacy_matte_failure_can_retry_from_the_same_photo(client):
+    from app.provider_diagnostics import PREPARATION_FAILED, SUBJECT_UNCLEAR
+
+    job_id = _create_job(client)
+    url = f"/api/v1/workspaces/{WORKSPACE_ID}/jobs/{job_id}"
+    with client.app.state.session_factory.begin() as db:
+        job = db.get(JobRecord, job_id)
+        item = db.scalar(select(JobItemRecord).where(JobItemRecord.job_id == job_id))
+        job.status = item.status = "failed"
+        job.finished_at = utc_now()
+        job.failed_item_count = 1
+        job.error_code = item.error_code = SUBJECT_UNCLEAR
+        job.error_details = item.error_details = {
+            "image_fidelity": {"preparation_stage": "source_matte", "image_requests": 0}
+        }
+    detail = client.get(url).json()
+    assert detail["error_code"] == PREPARATION_FAILED
+    assert detail["items"][0]["error_code"] == PREPARATION_FAILED
+    assert "原素材重试" in detail["error_message"]
+    assert "retry" in detail["allowed_actions"]
+    response = client.post(
+        f"{url}/retry", json={"scope": "failed"},
+        headers={"Idempotency-Key": str(uuid4())},
+    )
+    assert response.status_code == 201, response.text
+    assert response.json()["retry_of_job_id"] == job_id
+    with client.app.state.session_factory() as db:
+        assert db.get(JobRecord, job_id).error_code == SUBJECT_UNCLEAR
+
+
 def test_selected_retry_keeps_the_other_items_reupload_requirement(client):
     from app.provider_diagnostics import SUBJECT_UNCLEAR
     from tests.test_api import upload_asset
