@@ -74,6 +74,7 @@ def test_failed_trial_keeps_entitlement_and_explicit_restart_is_free(
     assert state["remaining_tasks"] == 1 and state["recovery_available"] is True
     assert state["session_id"] == doc
     assert len(gateway.images) == count
+    original_plans = list(gateway.plans)
 
     def never_recover(*args, **kwargs):
         raise AssertionError(
@@ -101,7 +102,7 @@ def test_failed_trial_keeps_entitlement_and_explicit_restart_is_free(
     )  # The read/state and constructor do not dispatch inline.
     gateway.failure = None
     assert execute(client, gateway, replacement) == "completed"
-    assert len(gateway.images) == 2 * count and len(gateway.plans) == 1
+    assert len(gateway.images) == 2 * count and gateway.plans == original_plans
 
     with client.app.state.session_factory() as session:
         old = session.get(JobRecord, original)
@@ -166,13 +167,14 @@ def test_normal_retry_cannot_spoof_the_server_restart_authorization(welcome_clie
 def test_free_restart_preserves_the_existing_bounded_recovery_limit(welcome_client):
     client = welcome_client
     base, doc, current, gateway = failed_trial(client)
+    original_plans = list(gateway.plans)
     for _ in range(3):
         reply = restart(client, base, doc, current)
         assert reply.status_code == 202, reply.text
         current = reply.json()["payload"]["job_ids"][0]
         assert execute(client, gateway, current) == "failed"
     assert restart(client, base, doc, current).status_code == 409
-    assert len(gateway.images) == 4 and len(gateway.plans) == 1
+    assert len(gateway.images) == 4 and gateway.plans == original_plans
 
 
 @pytest.fixture

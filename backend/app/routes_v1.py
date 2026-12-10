@@ -2279,6 +2279,7 @@ async def retry_job(
             )
         from .replica_retry import reconciliation_error_codes
 
+        fast_replica = replica_document.payload.get("replica_speed") == "fast"
         unknown_codes = reconciliation_error_codes(replica_document.payload)
         unknown = set(session.scalars(
             select(JobItemRecord.id).where(
@@ -2287,14 +2288,14 @@ async def retry_job(
             )
         ))
         if not free_replica_restart and (source.error_code in unknown_codes or unknown):
-            if replica_document.payload.get("replica_speed") != "fast" or not unknown:
+            if not fast_replica or not unknown:
                 raise ApiError(
                     409,
                     "REPLICA_OUTCOME_RECONCILIATION_REQUIRED",
                     "原生图结果尚未核实，请先找回原任务，避免重复生成。",
                 )
             held_replica_items = unknown
-        if not free_replica_restart:
+        if not free_replica_restart and not fast_replica:
             try:
                 await recover_outputs(
                     session, request.app.state.storage, replica_document, source

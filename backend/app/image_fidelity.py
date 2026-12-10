@@ -84,6 +84,20 @@ PHYSICAL_REVIEW_POLICY = (
 )
 DETAIL_REVIEW_VERSION = "garment-pose-review-v2"
 GARMENT_REVIEW_VERSION = "garment-count-review-v1"
+REPLICA_CLAIMS_REVIEW_VERSION = "replica-claims-review-v1"
+REPLICA_CLAIMS_REVIEW_POLICY = (
+    "Read every seller-facing headline, badge, icon caption and footer in the "
+    "actual candidate. List each distinct factual product claim in "
+    "marketing_claims. For each claim, cite the exact feature directly visible "
+    "in a product-authority photo or the corresponding seller-supplied fact "
+    "in the ORIGINAL USER REQUIREMENT. If neither supports the full claim, "
+    "mark its authority unsupported. A style reference, generated plan, "
+    "output illustration or decorative prop never substantiates a claim. "
+    "A pictured bag exterior alone does not prove water repellence, capacity, "
+    "hidden pockets or included accessories. Physical product print and "
+    "generic mood or scene labels are not factual product claims. Return an "
+    "empty list only when the candidate has no factual marketing claims."
+)
 GARMENT_REVIEW_POLICY = (
     "GARMENT COUNT REVIEW V1. When editing or wearing a referenced garment, "
     "explicitly count every visible button/fastener on the original garment "
@@ -305,6 +319,7 @@ def response_schema(
     selection: dict[str, Any] | None = None,
     *,
     print_geometry: bool = False,
+    audit_replica_claims: bool = False,
 ) -> dict[str, Any]:
     text = {"type": "string", "minLength": 1}
     properties: dict[str, Any]
@@ -465,6 +480,22 @@ def response_schema(
             "unresolved": {"type": "array", "items": text},
             "observable_defects": {"type": "array", "items": text},
         }
+        if audit_replica_claims:
+            properties["marketing_claims"] = {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["claim", "authority", "evidence"],
+                    "properties": {
+                        "claim": text,
+                        "authority": {
+                            "enum": ["product_photo", "seller_fact", "unsupported"],
+                        },
+                        "evidence": text,
+                    },
+                },
+            }
     return {
         "type": "object",
         "additionalProperties": False,
@@ -581,12 +612,20 @@ def validate_preparation(
     return payload
 
 
-def validate_review(payload: object) -> tuple[bool, list[str]]:
-    Draft202012Validator(response_schema(REVIEW)).validate(payload)
+def validate_review(
+    payload: object, *, audit_replica_claims: bool = False
+) -> tuple[bool, list[str]]:
+    Draft202012Validator(
+        response_schema(REVIEW, audit_replica_claims=audit_replica_claims)
+    ).validate(payload)
     assert isinstance(payload, dict)
     failed = [name for name in CHECKS if payload["checks"][name]["passed"] is not True]
     if payload["unresolved"] or payload["observable_defects"]:
         failed.append("unresolved_evidence")
+    if audit_replica_claims and any(
+        claim["authority"] == "unsupported" for claim in payload["marketing_claims"]
+    ):
+        failed.append("unsupported_product_claims")
     return not failed, failed
 
 
@@ -880,6 +919,7 @@ class FidelityGateway:
                     [str(settings.get("product_name") or ""), *[str(v) for v in facts]]
                 )
             replica_id = job.configuration.get("replica_session_id")
+            fast_replica = False
             if replica_id:
                 document = session.get(ReplicaDocumentRecord, replica_id)
                 if (
@@ -892,6 +932,7 @@ class FidelityGateway:
                     )
                 ):
                     raise ValueError("Confirmed replica source context changed")
+                fast_replica = document.payload.get("replica_speed") == "fast"
                 if not settings.get("instruction") and isinstance(
                     document.payload.get("facts"), str
                 ):
@@ -902,6 +943,7 @@ class FidelityGateway:
                 "job_type": job.type,
                 "item_key": item.item_key,
                 "settings": settings,
+                **({"fast_replica": True} if fast_replica else {}),
             }
 
     def _frozen(
@@ -997,6 +1039,8 @@ class FidelityGateway:
     ) -> Any:
         from .xinghe_agent import PlannerRequest
 
+        context = dict(context)
+        fast_replica = context.pop("fast_replica", False)
         return await self.wrapped.plan(
             PlannerRequest(
                 workspace_id=request.workspace_id,
@@ -1068,6 +1112,11 @@ class FidelityGateway:
                     + POLICY
                     + ("\n" + PHYSICAL_REVIEW_POLICY if profile == REVIEW else "")
                     + ("\n" + GARMENT_REVIEW_POLICY if profile == REVIEW else "")
+                    + (
+                        "\n" + REPLICA_CLAIMS_REVIEW_POLICY
+                        if profile == REVIEW and fast_replica
+                        else ""
+                    )
                     + "\nInspect attached pixels, not receipts. "
                     "Return the exact JSON schema. "
                     "Missing or uncertain evidence fails. Never guess physical text. "
@@ -3615,6 +3664,7 @@ class FidelityGateway:
                 "and full-canvas checks still apply."
             )
         feedback = None
+        audit_replica_claims = bool(context.get("fast_replica"))
         comparison_crops = any(
             source.source_role == "source_candidate_comparison"
             for source in original_sources
@@ -3633,7 +3683,9 @@ class FidelityGateway:
                 "source_recolor_proof": recolor_proof,
                 "contract_feedback": feedback,
                 "source_roles": [(s.asset_id, s.source_role) for s in original_sources],
-                "schema": response_schema(REVIEW),
+                "schema": response_schema(
+                    REVIEW, audit_replica_claims=audit_replica_claims
+                ),
                 "instruction": "Compare candidate against original authority, "
                 "including each selected design and exact visible physical text. "
                 + (
@@ -3725,7 +3777,12 @@ class FidelityGateway:
                     suffix=f":{attempt + 1}"
                     + (":standalone-page-v2" if bound_page else "")
                     + (":comparison-crop-v2" if comparison_crops else "")
-                    + (f":{DETAIL_REVIEW_VERSION}" if views else ""),
+                    + (f":{DETAIL_REVIEW_VERSION}" if views else "")
+                    + (
+                        f":{REPLICA_CLAIMS_REVIEW_VERSION}"
+                        if audit_replica_claims
+                        else ""
+                    ),
                 )
             except Exception as exc:
                 logger.warning(
@@ -3739,7 +3796,9 @@ class FidelityGateway:
             try:
                 if review.error_code:
                     raise ValueError("Review unavailable")
-                accepted, failed = validate_review(review.payload)
+                accepted, failed = validate_review(
+                    review.payload, audit_replica_claims=audit_replica_claims
+                )
                 if technical["server_technical_checks_passed"] is not True:
                     accepted = False
                     if "canvas" not in failed:
@@ -3955,7 +4014,11 @@ class FidelityGateway:
                 outcome=ProviderOutcome.FAILED,
                 artifact=None,
                 error_code="IMAGE_FIDELITY_REJECTED",
-                error_message="生成图未通过商品图案、文字或服装保真验收，候选原图已保留。",
+                error_message=(
+                    "生成图包含缺少原图或用户事实依据的商品卖点，候选图已保留。"
+                    if "unsupported_product_claims" in failed
+                    else "生成图未通过商品图案、文字或服装保真验收，候选原图已保留。"
+                ),
                 retryable=False,
                 raw_usage=raw,
             )

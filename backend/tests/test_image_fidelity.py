@@ -80,6 +80,26 @@ def test_all_true_cannot_override_unresolved_evidence(field):
     assert validate_review(value) == (False, ["unresolved_evidence"])
 
 
+def test_fast_replica_requires_and_checks_claim_evidence():
+    value = review()
+    with pytest.raises(ValidationError):
+        validate_review(value, audit_replica_claims=True)
+    value["marketing_claims"] = [{
+        "claim": "Visible front zip",
+        "authority": "product_photo",
+        "evidence": "Horizontal zipper on the front photo",
+    }]
+    assert validate_review(value, audit_replica_claims=True) == (True, [])
+    value["marketing_claims"].append({
+        "claim": "Water repellent",
+        "authority": "unsupported",
+        "evidence": "No treatment visible and no seller fact supports it",
+    })
+    assert validate_review(value, audit_replica_claims=True) == (
+        False, ["unsupported_product_claims"],
+    )
+
+
 @pytest.mark.parametrize("transcription", ["モモソガ", "ちいかわ", "UNREADABLE"])
 def test_independent_literal_readback_rejects_wrong_or_unknown_print(transcription):
     assert readback_matches({"text_runs": [transcription]}, preparation()) is False

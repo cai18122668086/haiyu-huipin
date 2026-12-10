@@ -454,7 +454,12 @@ async def analyse(
         "for the substitute and leave visible_copy empty. "
         "Never describe a hidden interior, rear, connection or other absent "
         "proof. An empty product_evidence list is allowed only on a context page "
-        "without product imagery."
+        "without product imagery. Every factual headline, badge, caption and "
+        "footer in visible_copy must have its full meaning supported by user_facts "
+        "or the selected evidence. Do not claim waterproofing, capacity, durability "
+        "or included extras from appearance or benchmark copy. Keep style and "
+        "layout with supported copy or a visual-only page when proof is missing. "
+        "Reserve visual_plan for composition, not additional copy or claims."
     )
     result = await gateway.plan(
         PlannerRequest(

@@ -392,6 +392,7 @@ def test_replica_reconciliation_reuses_frozen_original_photo_request(client):
                 }
             else:
                 assert request.planning_profile == REVIEW
+                assert "replica-claims-review-v1" in request.idempotency_key
                 payload = {
                     "checks": {
                         name: {"passed": True, "evidence": "visible match"}
@@ -399,6 +400,7 @@ def test_replica_reconciliation_reuses_frozen_original_photo_request(client):
                     },
                     "unresolved": [],
                     "observable_defects": [],
+                    "marketing_claims": [],
                 }
             return PlannerCallResult(payload, "vision", {}, {"reported": True}, 0.1, 0)
 
