@@ -179,7 +179,18 @@ class FastReplicaProvider:
                 raise ApiError(
                     409, "FAST_REPLICA_PLAN_CHANGED", "已有图片不属于当前方案。"
                 )
-            if old.get("state") == "returned" or (
+            explicit_free_restart = (
+                job.configuration.get("_free_replica_restart_from")
+                == job.retry_of_job_id
+                == old.get("job_id")
+                and job.retry_of_job_id is not None
+                and row.payload.get("use_welcome_trial") is True
+            )
+            restart_original = (
+                explicit_free_restart
+                and old.get("delivery_status") == "original_fallback"
+            )
+            if (old.get("state") == "returned" and not restart_original) or (
                 old.get("state") == "rejected"
                 and old.get("object_key")
                 and not skip_rejected_cache
@@ -219,13 +230,6 @@ class FastReplicaProvider:
                     )
                 ):
                     original = None
-            explicit_free_restart = (
-                job.configuration.get("_free_replica_restart_from")
-                == job.retry_of_job_id
-                == old.get("job_id")
-                and job.retry_of_job_id is not None
-                and row.payload.get("use_welcome_trial") is True
-            )
             if (
                 old
                 and original is None

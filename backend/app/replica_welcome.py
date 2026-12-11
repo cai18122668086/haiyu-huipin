@@ -171,7 +171,13 @@ def free_pricing(session: Session, job: JobRecord, pricing: dict) -> bool:
             job.root_job_id != grant.source_job_id
             or not parent
             or parent.workspace_id != job.workspace_id
-            or parent.status not in {"partial", "failed", "cancelled"}
+            or (
+                parent.status not in {"partial", "failed", "cancelled"}
+                and not (
+                    parent.status == "completed"
+                    and job.configuration.get("_free_replica_restart_from") == parent.id
+                )
+            )
             or (
                 parent.id != grant.source_job_id
                 and parent.root_job_id != grant.source_job_id
