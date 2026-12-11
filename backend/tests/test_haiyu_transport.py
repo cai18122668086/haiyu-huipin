@@ -114,6 +114,40 @@ def test_five_models_are_tried_in_order_and_stop_on_success(masked):
     assert all(call["files"] == transport.calls[0]["files"] for call in transport.calls)
 
 
+def test_replica_backup_uses_auto_size_and_preserves_original_references(tmp_path):
+    delegate = Transport([image_response()])
+    transport = HaiyuTransport(
+        delegate, send_size=True, native_references=True, journal_dir=tmp_path,
+    )
+    gateway = TengliOpenAICompatibleGateway(
+        api_key="test-server-secret",
+        base_url="https://api.haiyushuke.com",
+        planner_model="deepseek-v4.1-flash-1017",
+        image_model="image-2.5",
+        image_fallback_models=("image-2.5-sunburst",),
+        transport=transport,
+    )
+    product = SourceImage(
+        "original", "F001", "original.png", "image/png", "test", png(),
+    )
+    frame = SourceImage(
+        "frame", "F001", "frame.png", "image/png", "test", png("white"),
+        source_role="format_canvas",
+    )
+    result = asyncio.run(gateway.edit(ImageEditRequest(
+        "ws", "job", "item", "attempt", 1, "F001", (product, frame),
+        "Keep the original product on the requested canvas", "high", "backup-order",
+        "1024x1119", single_dispatch=True, haiyu_native_canvas="auto",
+        replica_delivery_review=True, replica_image_route="image-backup-1",
+        preserve_provider_artifact=True,
+    )))
+    assert result.outcome == ProviderOutcome.SUCCEEDED
+    call, = delegate.calls
+    assert dict(call["fields"])["model"] == "image-2.5-sunburst"
+    assert dict(call["fields"])["size"] == "auto"
+    assert [file[3] for file in call["files"]] == [product.payload, frame.payload]
+
+
 @pytest.mark.parametrize("error", ["invalid_image", "content_policy_violation"])
 def test_invalid_input_and_policy_errors_do_not_switch_models(error):
     transport = Transport([(400, {"error": {"code": error}})])

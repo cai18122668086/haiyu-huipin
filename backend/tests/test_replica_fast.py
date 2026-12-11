@@ -201,13 +201,16 @@ def test_complete_delivery_rotates_redraws_chooses_best_and_exports_in_order(cli
                 )
             raw = await super().edit(req)
             major = req.group_key == "F003"
-            if major and attempt == 2:
+            wrong_frame = req.group_key == "F002" and attempt == 2
+            if (major and attempt == 2) or wrong_frame:
                 buffer = BytesIO()
-                size = (raw.artifact.width, raw.artifact.height)
+                extra_height = 128 if wrong_frame else 0
+                size = (raw.artifact.width, raw.artifact.height + extra_height)
                 Image.new("RGB", size, "blue").save(buffer, "PNG")
                 data = buffer.getvalue()
                 raw = replace(raw, artifact=replace(
                     raw.artifact, payload=data, sha256=hashlib.sha256(data).hexdigest(),
+                    width=size[0], height=size[1],
                 ))
             if attempt == 1:
                 self.first_candidates[req.group_key] = raw.artifact.sha256
@@ -224,7 +227,7 @@ def test_complete_delivery_rotates_redraws_chooses_best_and_exports_in_order(cli
         for key, requests in gateway.orders.items()
     } == {
         "F001": ["primary"],
-        "F002": ["primary", "backup"],
+        "F002": ["primary", "backup", "backup"],
         "F003": ["primary", "primary"],
         "F004": ["primary", "backup"],
     }

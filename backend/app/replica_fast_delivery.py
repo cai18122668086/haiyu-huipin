@@ -75,6 +75,9 @@ async def deliver_page(
             replica_image_route=order["route"],
             reconcile_only=resume,
             replica_delivery_review=True,
+            haiyu_native_canvas=(
+                "auto" if order["route"] != delivery["routes"][0] else None
+            ),
             prompt=image.prompt + (CORRECTION if order["correct"] else ""),
         )
         try:
@@ -87,23 +90,32 @@ async def deliver_page(
         raw = result.raw_usage or {}
         audit = raw.get("metrics", {}).get("image_fidelity", {})
         candidate = None
+        format_deviation = False
         if result.artifact is not None:
             try:
                 valid = validate(result.artifact)
-            except (ApiError, OSError):
-                pass  # A new route may still return the approved canvas.
+            except ApiError:
+                # Auto-sizing routes can produce a usable image off target.
+                # Keep its native pixels as a reviewed candidate.
+                format_deviation = True
+                candidate = await save(result.artifact)
+            except OSError:
+                pass
             else:
                 candidate = await save(valid)
         similarity = audit.get("similarity")
         quality = (
-            "accepted" if audit.get("accepted") is True
+            "major" if format_deviation
+            else "accepted" if audit.get("accepted") is True
             else "major" if type(similarity) is int
             else "unverified"
         )
         order.update(
             state="completed", candidate=candidate, quality=quality,
             similarity=similarity if type(similarity) is int else 0,
-            failed_checks=audit.get("failed_checks", []),
+            failed_checks=sorted(set(audit.get("failed_checks", ())) | (
+                {"canvas"} if format_deviation else set()
+            )),
             can_rotate=result.error_code != "IMAGE_CONTENT_REJECTED",
             error_code=result.error_code,
             provider_request_id=result.provider_request_id,

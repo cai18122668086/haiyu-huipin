@@ -3153,7 +3153,9 @@ class TengliOpenAICompatibleGateway:
                 if (
                     request.haiyu_native_canvas
                     and urlparse(route.image_base_url).hostname == "api.haiyushuke.com"
-                    and route.image_model == "image-2.5"
+                    and (
+                        route.image_model == "image-2.5" or request.replica_delivery_review
+                    )
                 ):
                     route_fields = [
                         (key, request.haiyu_native_canvas if key == "size" else val)
@@ -3162,19 +3164,17 @@ class TengliOpenAICompatibleGateway:
                     if request.haiyu_native_canvas == "auto":
                         # This relay has no explicit 16:9 edit preset. Supply
                         # the target framing as a separate, non-product input.
-                        guide = BytesIO()
-                        Image.new("RGB", _parse_image_size(request.size), "white").save(
-                            guide, "PNG"
-                        )
-                        route_files = [
-                            *files,
-                            (
-                                "image",
-                                "output-framing.png",
-                                "image/png",
-                                guide.getvalue(),
-                            ),
-                        ]
+                        if not request.replica_delivery_review or (
+                            request.sources[-1].source_role != "format_canvas"
+                        ):
+                            guide = BytesIO()
+                            size = _parse_image_size(request.size)
+                            Image.new("RGB", size, "white").save(guide, "PNG")
+                            route_files = [
+                                *files,
+                                ("image", "output-framing.png", "image/png",
+                                 guide.getvalue()),
+                            ]
                         route_fields = [
                             (
                                 key,
