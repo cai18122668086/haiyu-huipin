@@ -14,6 +14,8 @@ from app.models import (
     WorkspaceCreditAccountRecord,
 )
 from app.onboarding import personal_workspace_id
+from app.provider import ProviderOutcome
+from app.xinghe_agent import ImageCallResult
 from tests.test_api import image_payload
 from tests.test_credit_payments import pilot_client as pilot_client
 from tests.test_credit_payments_postgres import postgres_credits as postgres_credits
@@ -21,10 +23,10 @@ from tests.test_replica_fast import Gateway, execute, proposal
 from tests.test_replica_welcome import welcome_client as welcome_client
 
 
-def failed_trial(client, count=1):
+def failed_trial(client, count=1, *, gateway=None, status="failed"):
     workspace = personal_workspace_id("usr_test")
     base = f"/api/v1/workspaces/{workspace}"
-    gateway = Gateway(proposal(count=count), failure="unknown")
+    gateway = gateway or Gateway(proposal(count=count), failure="unknown")
     client.app.state.replica_gateway = gateway
     client.app.state.settings.reference_remix_provider_enabled = True
     assets = []
@@ -52,7 +54,7 @@ def failed_trial(client, count=1):
     document_id = reply.json()["id"]
     doc = client.get(base + "/replica/documents/" + document_id).json()
     job_id = doc["payload"]["job_ids"][0]
-    assert execute(client, gateway, job_id) == "failed"
+    assert execute(client, gateway, job_id) == status
     return base, document_id, job_id, gateway
 
 
@@ -162,6 +164,35 @@ def test_normal_retry_cannot_spoof_the_server_restart_authorization(welcome_clie
         row.payload = {**row.payload, "use_welcome_trial": False}
         session.commit()
     assert restart(welcome_client, base, doc, original).status_code == 409
+
+
+def test_original_only_delivery_keeps_the_free_trial_recoverable(welcome_client):
+    class DeliveryGateway(Gateway):
+        def fast_replica_delivery_routes(self):
+            return ("primary", "backup")
+
+        async def edit_fast_replica_delivery(self, request, parent_key):
+            if self.failure:
+                self.images.append(request)
+                return ImageCallResult(
+                    ProviderOutcome.OUTCOME_UNKNOWN, None, {}, {}, 0, None,
+                    error_code="IMAGE_TASK_QUERY_UNCONFIRMED",
+                )
+            return await self.edit(request)
+
+    client = welcome_client
+    gateway = DeliveryGateway(proposal(), failure="unknown")
+    base, doc, old, _ = failed_trial(client, gateway=gateway, status="completed")
+    state = client.get(base + "/promotions/replica-welcome").json()
+    assert state["status"] == "recoverable"
+    reply = restart(client, base, doc, old)
+    assert reply.status_code == 202, reply.text
+    replacement, = reply.json()["payload"]["job_ids"]
+    assert replacement != old
+    gateway.failure = None
+    assert execute(client, gateway, replacement) == "completed"
+    assert len(gateway.images) == 3
+    assert client.get(base + "/promotions/replica-welcome").json()["status"] == "used"
 
 
 def test_free_restart_preserves_the_existing_bounded_recovery_limit(welcome_client):

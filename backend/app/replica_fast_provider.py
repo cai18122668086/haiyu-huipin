@@ -7,7 +7,7 @@ import json
 import logging
 from dataclasses import replace
 from io import BytesIO
-from typing import Any
+from typing import Any, cast
 
 from PIL import Image
 
@@ -33,7 +33,7 @@ from .replica_fast import (
 )
 from .services import get_ready_assets
 from .storage import ValidatedImage
-from .xinghe_agent import ImageEditRequest, SourceImage, XingheGateway
+from .xinghe_agent import ImageCallResult, ImageEditRequest, SourceImage, XingheGateway
 
 logger = logging.getLogger(__name__)
 
@@ -154,6 +154,7 @@ class FastReplicaProvider:
         request: ProviderRequest,
         *,
         skip_rejected_cache: bool = False,
+        delivery_routes: tuple[str, ...] = (),
     ) -> dict[str, Any]:
         with self.session_factory() as session:
             job = session.get(JobRecord, request.job_id, with_for_update=True)
@@ -178,7 +179,18 @@ class FastReplicaProvider:
                 raise ApiError(
                     409, "FAST_REPLICA_PLAN_CHANGED", "已有图片不属于当前方案。"
                 )
-            if old.get("state") == "returned" or (
+            explicit_free_restart = (
+                job.configuration.get("_free_replica_restart_from")
+                == job.retry_of_job_id
+                == old.get("job_id")
+                and job.retry_of_job_id is not None
+                and row.payload.get("use_welcome_trial") is True
+            )
+            restart_original = (
+                explicit_free_restart
+                and old.get("delivery_status") == "original_fallback"
+            )
+            if (old.get("state") == "returned" and not restart_original) or (
                 old.get("state") == "rejected"
                 and old.get("object_key")
                 and not skip_rejected_cache
@@ -218,13 +230,6 @@ class FastReplicaProvider:
                     )
                 ):
                     original = None
-            explicit_free_restart = (
-                job.configuration.get("_free_replica_restart_from")
-                == job.retry_of_job_id
-                == old.get("job_id")
-                and job.retry_of_job_id is not None
-                and row.payload.get("use_welcome_trial") is True
-            )
             if (
                 old
                 and original is None
@@ -239,6 +244,11 @@ class FastReplicaProvider:
                     "PROVIDER_OUTCOME_UNKNOWN",
                     "原生图结果尚未核实，已停止重复提交。",
                 )
+            delivery = (
+                old.get("delivery") if original is not None
+                else {"routes": list(delivery_routes[:2]), "orders": []}
+                if delivery_routes else None
+            )
             receipts[unit["id"]] = {
                 "state": "invoked",
                 "job_id": request.job_id,
@@ -248,14 +258,18 @@ class FastReplicaProvider:
                 **(
                     {"original_attempt_id": original.id} if original is not None else {}
                 ),
+                **({"delivery": delivery} if delivery is not None else {}),
             }
             row.payload = {**row.payload, "_fast_invocations": receipts}
             row.updated_at = utc_now()
             session.commit()
-            return (
-                {"recovery_idempotency_key": original.provider_idempotency_key}
-                if original is not None else {}
-            )
+            return {
+                **(
+                    {"recovery_idempotency_key": original.provider_idempotency_key}
+                    if original is not None else {}
+                ),
+                **({"delivery": delivery} if delivery is not None else {}),
+            }
 
     def _finish(
         self,
@@ -319,6 +333,75 @@ class FastReplicaProvider:
             pricing_version=self.pricing_version,
         )
 
+    async def _save_delivery(
+        self, artifact: ProviderArtifact, document_id: str, unit_id: str,
+        workspace_id: str,
+    ) -> dict[str, Any]:
+        suffix = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}[
+            artifact.content_type
+        ]
+        prefix = f"{workspace_id}/replica-fast/{document_id}/{unit_id}"
+        key = f"{prefix}/{artifact.sha256}.{suffix}"
+        await self.storage.save_validated(ValidatedImage(
+            payload=artifact.payload, filename=artifact.filename,
+            content_type=artifact.content_type, width=artifact.width,
+            height=artifact.height, object_key=key, sha256=artifact.sha256,
+        ))
+        return {
+            "filename": artifact.filename, "content_type": artifact.content_type,
+            "width": artifact.width, "height": artifact.height, "object_key": key,
+            "sha256": artifact.sha256,
+        }
+
+    async def _read_delivery(
+        self, entry: dict[str, Any], *, reused: bool,
+    ) -> ProviderResult:
+        data = await self.storage.read_bytes(entry["object_key"])
+        artifact = ProviderArtifact(
+            data, entry["filename"], entry["content_type"], entry["width"],
+            entry["height"], entry["sha256"],
+        )
+        usage = entry["usage"]
+        return ProviderResult(
+            outcome=ProviderOutcome.SUCCEEDED,
+            artifact=artifact,
+            provider_request_id=None if reused else entry.get("provider_request_id"),
+            usage_reported=bool(usage.get("reported")),
+            actual_cost_micros=0 if reused else entry["actual_cost_micros"],
+            estimated_cost_micros=0 if reused else entry["estimated_cost_micros"],
+            raw_usage={
+                **usage, **({"reused": True, "network_requests": 0} if reused else {}),
+            },
+        )
+
+    async def _deliver(
+        self, request: ProviderRequest, image: ImageEditRequest, document_id: str,
+        unit: dict[str, Any], delivery: dict[str, Any], fallback: ProviderArtifact,
+    ) -> ProviderResult:
+        from .replica_fast_delivery import deliver_page
+
+        async def save(artifact: ProviderArtifact) -> dict[str, Any]:
+            return await self._save_delivery(
+                artifact, document_id, unit["id"], request.workspace_id,
+            )
+
+        def checkpoint(receipt: dict[str, Any]) -> None:
+            self._finish(document_id, unit, request, receipt)
+
+        def validate(artifact: ProviderArtifact) -> ProviderArtifact:
+            return self._artifact(artifact.payload, unit["canvas"])
+
+        async def edit(child: ImageEditRequest) -> ImageCallResult:
+            result: ImageCallResult = await cast(
+                Any, self.gateway
+            ).edit_fast_replica_delivery(child, request.idempotency_key)
+            return result
+
+        selected = await deliver_page(
+            image, delivery, fallback, edit, validate, save, checkpoint,
+        )
+        return await self._read_delivery(selected, reused=False)
+
     async def _execute(self, request: ProviderRequest) -> ProviderResult:
         invoked = False
         result = None
@@ -366,8 +449,17 @@ class FastReplicaProvider:
                         source_role="format_canvas",
                     )
                 )
-            cached = self._claim(document_id, plan, unit, request)
-            while cached and "recovery_idempotency_key" not in cached:
+            route_list = getattr(self.gateway, "fast_replica_delivery_routes", None)
+            cached = self._claim(
+                document_id, plan, unit, request,
+                delivery_routes=route_list() if callable(route_list) else (),
+            )
+            if cached.get("state") == "returned" and cached.get("delivery_status"):
+                return await self._read_delivery(cached, reused=True)
+            while (
+                cached and "recovery_idempotency_key" not in cached
+                and "delivery" not in cached
+            ):
                 data = await self.storage.read_bytes(cached["object_key"])
                 if hashlib.sha256(data).hexdigest() != cached["sha256"]:
                     raise ApiError(
@@ -433,6 +525,26 @@ class FastReplicaProvider:
                 preserve_provider_artifact=True,
                 single_dispatch=True,
             )
+            if "delivery" in cached:
+                approved = {
+                    row["asset_id"] for row in unit.get("product_evidence", [])
+                }
+                products = tuple(
+                    source for source in sources
+                    if source.source_role == "product_reference"
+                )
+                source = next(
+                    (source for source in products if source.asset_id in approved),
+                    products[0],
+                )
+                record = records[source.asset_id]
+                return await self._deliver(
+                    request, image_request, document_id, unit, cached["delivery"],
+                    ProviderArtifact(
+                        source.payload, source.filename, source.content_type,
+                        record[4], record[5], source.sha256,
+                    ),
+                )
             recovery_key = cached.get("recovery_idempotency_key")
             if recovery_key:
                 recover = getattr(self.gateway, "reconcile_fast_replica", None)

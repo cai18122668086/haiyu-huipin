@@ -651,6 +651,8 @@ class ImageEditRequest:
     single_dispatch: bool = False
     reconcile_only: bool = False
     haiyu_native_canvas: str | None = None
+    replica_image_route: str | None = None
+    replica_delivery_review: bool = False
 
 
 @dataclass(frozen=True)
@@ -2440,6 +2442,9 @@ class TengliOpenAICompatibleGateway:
             return (*image_routes, self._image_failover_route)
         return image_routes
 
+    def fast_replica_routes(self) -> tuple[str, ...]:
+        return tuple(route.name for route in self._image_routes())
+
     def _visual_review_route(self, attempt: int = 0) -> _ProviderRoute:
         routes = self._ordered_routes()
         return routes[min(max(0, attempt), len(routes) - 1)]
@@ -3121,10 +3126,16 @@ class TengliOpenAICompatibleGateway:
             for source in request.sources
         ]
         try:
-            routes = self._image_routes()
-            if request.reconcile_only:
-                from .haiyu_transport import HaiyuTransport
+            from .haiyu_transport import HaiyuTransport
 
+            routes = self._image_routes()
+            if request.replica_image_route is not None:
+                routes = tuple(
+                    route for route in routes if route.name == request.replica_image_route
+                )
+                if not routes:
+                    raise XingheAgentError("IMAGE_ROUTE_UNAVAILABLE", "原生图渠道不可用。")
+            if request.reconcile_only:
                 if not isinstance(self.transport, HaiyuTransport):
                     raise XingheAgentError("PROVIDER_RESPONSE_INVALID", "原任务查询恢复不可用，未发送新的生成请求。")
                 routes = tuple(route for route in routes if self.transport.accepted_task(
@@ -3142,7 +3153,9 @@ class TengliOpenAICompatibleGateway:
                 if (
                     request.haiyu_native_canvas
                     and urlparse(route.image_base_url).hostname == "api.haiyushuke.com"
-                    and route.image_model == "image-2.5"
+                    and (
+                        route.image_model == "image-2.5" or request.replica_delivery_review
+                    )
                 ):
                     route_fields = [
                         (key, request.haiyu_native_canvas if key == "size" else val)
@@ -3151,19 +3164,17 @@ class TengliOpenAICompatibleGateway:
                     if request.haiyu_native_canvas == "auto":
                         # This relay has no explicit 16:9 edit preset. Supply
                         # the target framing as a separate, non-product input.
-                        guide = BytesIO()
-                        Image.new("RGB", _parse_image_size(request.size), "white").save(
-                            guide, "PNG"
-                        )
-                        route_files = [
-                            *files,
-                            (
-                                "image",
-                                "output-framing.png",
-                                "image/png",
-                                guide.getvalue(),
-                            ),
-                        ]
+                        if not request.replica_delivery_review or (
+                            request.sources[-1].source_role != "format_canvas"
+                        ):
+                            guide = BytesIO()
+                            size = _parse_image_size(request.size)
+                            Image.new("RGB", size, "white").save(guide, "PNG")
+                            route_files = [
+                                *files,
+                                ("image", "output-framing.png", "image/png",
+                                 guide.getvalue()),
+                            ]
                         route_fields = [
                             (
                                 key,
@@ -3185,7 +3196,15 @@ class TengliOpenAICompatibleGateway:
                         and type(self.transport) is UrllibOpenAITransport
                         else self.transport
                     )
-                    resume_options = {"reconcile_only": True} if request.reconcile_only else {}
+                    resume_options: dict[str, Any] = (
+                        {"reconcile_only": True} if request.reconcile_only else {}
+                    )
+                    if request.replica_delivery_review and isinstance(
+                        transport, HaiyuTransport
+                    ):
+                        resume_options["_deadline"] = time.monotonic() + (
+                            30 if request.reconcile_only else 240
+                        )
                     status, response = await transport.post_multipart(
                         url=urljoin(route.image_base_url, "v1/images/edits"),
                         headers=self._headers(

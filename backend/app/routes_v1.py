@@ -1795,7 +1795,15 @@ def _job_archive_snapshot(
                 409, "NATIVE_DETAIL_DELIVERY_CONTEXT_MISSING", "原始方案缺失。"
             )
         return job, plan, [], False
-    if job.type not in {
+    from .replica_fast import SKILLS as FAST_REPLICA_SKILLS
+
+    fast_replica = (
+        job.type == JobType.REFERENCE_REMIX.value
+        and job.configuration.get("replica_session_id")
+        and job.configuration.get("settings", {}).get("reference_skill")
+        in FAST_REPLICA_SKILLS.values()
+    )
+    if not fast_replica and job.type not in {
         JobType.DETAIL_PACK.value,
         JobType.AMAZON_VISUAL_SUITE.value,
         JobType.DOMESTIC_MAIN_IMAGE.value,
@@ -2215,7 +2223,18 @@ async def retry_job(
         and source.status == JobStatus.COMPLETED.value
         and payload.scope == RetryScope.SELECTED
     )
-    if not manual_refined_revision and JobStatus(source.status) not in {
+    free_replica_restart = (
+        getattr(getattr(request, "state", None), "free_replica_restart_job_id", None)
+        == source.id
+    )
+    restart_original_fallbacks = (
+        source.type == JobType.REFERENCE_REMIX.value
+        and free_replica_restart
+        and source.status == JobStatus.COMPLETED.value
+    )
+    if not (manual_refined_revision or restart_original_fallbacks) and JobStatus(
+        source.status
+    ) not in {
         JobStatus.PARTIAL,
         JobStatus.FAILED,
         JobStatus.CANCELLED,
@@ -2251,10 +2270,6 @@ async def retry_job(
     )
     replica_document = None
     held_replica_items: set[str] = set()
-    free_replica_restart = (
-        getattr(getattr(request, "state", None), "free_replica_restart_job_id", None)
-        == source.id
-    )
     document_id = source.configuration.get("replica_session_id")
     if source.type == JobType.REFERENCE_REMIX.value and document_id:
         from .models import ReplicaDocumentRecord
@@ -2303,7 +2318,12 @@ async def retry_job(
             except ReplicaNativeError as error:
                 raise ApiError(409, "REPLICA_RECOVERY_INVALID", str(error)) from error
         payload = payload.model_copy(
-            update={"scope": RetryScope.FAILED, "item_ids": []}
+            update={
+                "scope": (
+                    RetryScope.FULL if restart_original_fallbacks else RetryScope.FAILED
+                ),
+                "item_ids": [],
+            }
         )
     enforce_active_job_limit(session, workspace.workspace_id)
     selected = [

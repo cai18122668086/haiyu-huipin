@@ -2,17 +2,19 @@
 
 import asyncio
 import hashlib
+from collections import defaultdict
 from copy import deepcopy
 from dataclasses import replace
 from io import BytesIO
 from types import SimpleNamespace
 from uuid import uuid4
+from zipfile import ZipFile
 
 import pytest
 from PIL import Image
 
 from app.execution import ExecutionCoordinator
-from app.models import ReplicaDocumentRecord
+from app.models import CreditReservationRecord, ReplicaDocumentRecord
 from app.provider import ProviderArtifact, ProviderOutcome
 from app.replica_fast import CONCURRENCY, SKILLS, compile_plan
 from app.replica_fast_provider import FastReplicaProvider
@@ -173,6 +175,137 @@ def execute(client, gateway, job_id):
         artifact_storage=state.storage,
     )
     return asyncio.run(coordinator.run(job_id))
+
+
+def test_complete_delivery_rotates_redraws_chooses_best_and_exports_in_order(client):
+    class DeliveryGateway(Gateway):
+        def __init__(self):
+            super().__init__(proposal(count=4))
+            self.orders = defaultdict(list)
+            self.first_candidates = {}
+
+        def fast_replica_delivery_routes(self):
+            return ("primary", "backup")
+
+        async def edit_fast_replica_delivery(self, req, parent_key):
+            assert req.idempotency_key.startswith(parent_key + ":replica-delivery:")
+            assert req.replica_delivery_review and req.single_dispatch
+            assert not req.reconcile_only
+            self.orders[req.group_key].append(req)
+            attempt = len(self.orders[req.group_key])
+            if req.group_key == "F004" or (req.group_key == "F002" and attempt == 1):
+                return ImageCallResult(
+                    ProviderOutcome.OUTCOME_UNKNOWN, "order-" + uuid4().hex,
+                    {"network_requests": 1}, {}, 0.1, None,
+                    error_code="IMAGE_TASK_QUERY_UNCONFIRMED",
+                )
+            raw = await super().edit(req)
+            major = req.group_key == "F003"
+            wrong_frame = req.group_key == "F002" and attempt == 2
+            if (major and attempt == 2) or wrong_frame:
+                buffer = BytesIO()
+                extra_height = 128 if wrong_frame else 0
+                size = (raw.artifact.width, raw.artifact.height + extra_height)
+                Image.new("RGB", size, "blue").save(buffer, "PNG")
+                data = buffer.getvalue()
+                raw = replace(raw, artifact=replace(
+                    raw.artifact, payload=data, sha256=hashlib.sha256(data).hexdigest(),
+                    width=size[0], height=size[1],
+                ))
+            if attempt == 1:
+                self.first_candidates[req.group_key] = raw.artifact.sha256
+            return replace(raw, raw_usage={"metrics": {"image_fidelity": {
+                "accepted": not major, "similarity": 70 if attempt == 1 else 60,
+                "failed_checks": ["protected_attributes"] if major else [],
+            }}})
+
+    gateway = DeliveryGateway()
+    job_id = confirm(client, create(client, gateway, count=4))
+    assert execute(client, gateway, job_id) == "completed"
+    assert {
+        key: [req.replica_image_route for req in requests]
+        for key, requests in gateway.orders.items()
+    } == {
+        "F001": ["primary"],
+        "F002": ["primary", "backup", "backup"],
+        "F003": ["primary", "primary"],
+        "F004": ["primary", "backup"],
+    }
+    assert "Correct material visual differences" in gateway.orders["F003"][1].prompt
+    assert len({
+        next(s.sha256 for s in req.sources if s.source_role == "product_reference")
+        for requests in gateway.orders.values() for req in requests
+    }) == 1
+
+    url = f"/api/v1/workspaces/ws_test/jobs/{job_id}"
+    job = client.get(url).json()
+    assets = sorted(
+        (asset for asset in job["assets"] if asset["is_deliverable"]),
+        key=lambda asset: asset["ordinal"],
+    )
+    assert [a["validation"]["delivery_status"] for a in assets] == [
+        "delivered", "delivered", "fidelity_warning", "original_fallback",
+    ]
+    assert assets[2]["validation"]["sha256"] == gateway.first_candidates["F003"]
+    original = next(
+        s for s in gateway.orders["F004"][0].sources
+        if s.source_role == "product_reference"
+    )
+    assert assets[3]["validation"]["sha256"] == original.sha256
+    with client.app.state.session_factory() as db:
+        reservation = db.query(CreditReservationRecord).filter_by(job_id=job_id).one()
+        assert reservation.reserved_credits == 32 and reservation.settled_credits == 24
+    response = client.get(url + "/deliverables.zip")
+    assert response.status_code == 200, response.text
+    with ZipFile(BytesIO(response.content)) as archive:
+        assert [
+            hashlib.sha256(archive.read(name)).hexdigest()
+            for name in archive.namelist()
+        ] == [asset["validation"]["sha256"] for asset in assets]
+
+
+def test_complete_delivery_resumes_the_same_wire_order_before_using_backup():
+    from app.replica_fast_delivery import deliver_page
+    from app.xinghe_agent import ImageEditRequest
+
+    image = ImageEditRequest(
+        "workspace", "job", "item", "current-attempt", 1, "F001", (),
+        "original approved prompt", "high", "current-lease-key", "1024x1024",
+    )
+    data = b"original-source"
+    asset = ProviderArtifact(
+        data, "source.png", "image/png", 800, 800, hashlib.sha256(data).hexdigest(),
+    )
+    delivery = {
+        "routes": ["primary", "backup"],
+        "orders": [{
+            "purpose": "initial", "route": "primary", "key": "first-wire-order",
+            "state": "invoked", "correct": False,
+        }],
+    }
+    receipts = []
+    calls = []
+
+    async def edit(child):
+        calls.append(child)
+        return ImageCallResult(
+            ProviderOutcome.OUTCOME_UNKNOWN, "original-task", {}, {}, 1, None,
+            error_code="IMAGE_TASK_QUERY_UNCONFIRMED",
+        )
+
+    async def save(chosen):
+        assert chosen is asset
+        return {"object_key": "workspace/original.png", "sha256": chosen.sha256}
+
+    result = asyncio.run(deliver_page(
+        image, delivery, asset, edit, lambda candidate: candidate, save,
+        lambda receipt: receipts.append(deepcopy(receipt)),
+    ))
+    assert calls[0].reconcile_only and calls[0].idempotency_key == "first-wire-order"
+    assert calls[1].replica_image_route == "backup" and not calls[1].reconcile_only
+    assert len(calls) == 2
+    assert receipts[1]["delivery"]["orders"][1]["state"] == "invoked"
+    assert result["delivery_status"] == "original_fallback"
 
 
 @pytest.mark.parametrize("method", ["exact", "style"])
