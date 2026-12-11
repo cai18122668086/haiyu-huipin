@@ -85,6 +85,18 @@ PHYSICAL_REVIEW_POLICY = (
 DETAIL_REVIEW_VERSION = "garment-pose-review-v2"
 GARMENT_REVIEW_VERSION = "garment-count-review-v1"
 REPLICA_CLAIMS_REVIEW_VERSION = "replica-claims-review-v2"
+REPLICA_DELIVERY_REVIEW_POLICY = (
+    "For this fast replica, distinguish a material deviation from normal visual "
+    "variation. In major_checks, list only failed checks with a visible material "
+    "error: incorrect product, silhouette, color, missing or added meaningful "
+    "parts, wrong readable marks, invented construction, or a missed page task. "
+    "Lighting, soft folds, minor print-edge variation and fine detail already "
+    "unreadable in the original are acceptable. Insufficient source visibility "
+    "alone is not evidence of a material change. Score likeness to the product "
+    "original and completion of the approved page from 0 to 100; prioritize "
+    "product identity and parts over decorative layout. The score will be used "
+    "to select the closest of two independently generated candidates."
+)
 REPLICA_CLAIMS_REVIEW_POLICY = (
     "Read every seller-facing headline, badge, icon caption and footer in the "
     "actual candidate. List each distinct factual product claim in "
@@ -326,6 +338,7 @@ def response_schema(
     *,
     print_geometry: bool = False,
     audit_replica_claims: bool = False,
+    replica_delivery: bool = False,
 ) -> dict[str, Any]:
     text = {"type": "string", "minLength": 1}
     properties: dict[str, Any]
@@ -502,6 +515,11 @@ def response_schema(
                     },
                 },
             }
+        if replica_delivery:
+            properties["major_checks"] = {
+                "type": "array", "items": {"enum": list(CHECKS)}, "uniqueItems": True,
+            }
+            properties["similarity"] = {"type": "integer", "minimum": 0, "maximum": 100}
     return {
         "type": "object",
         "additionalProperties": False,
@@ -619,14 +637,23 @@ def validate_preparation(
 
 
 def validate_review(
-    payload: object, *, audit_replica_claims: bool = False, seller_facts: str = ""
+    payload: object, *, audit_replica_claims: bool = False, seller_facts: str = "",
+    replica_delivery: bool = False,
 ) -> tuple[bool, list[str]]:
     Draft202012Validator(
-        response_schema(REVIEW, audit_replica_claims=audit_replica_claims)
+        response_schema(
+            REVIEW, audit_replica_claims=audit_replica_claims,
+            replica_delivery=replica_delivery,
+        )
     ).validate(payload)
     assert isinstance(payload, dict)
-    failed = [name for name in CHECKS if payload["checks"][name]["passed"] is not True]
-    if payload["unresolved"] or payload["observable_defects"]:
+    failed = (
+        list(payload["major_checks"]) if replica_delivery
+        else [name for name in CHECKS if payload["checks"][name]["passed"] is not True]
+    )
+    if not replica_delivery and (
+        payload["unresolved"] or payload["observable_defects"]
+    ):
         failed.append("unresolved_evidence")
     if audit_replica_claims:
         authority = " ".join(unicodedata.normalize("NFC", seller_facts).split())
@@ -872,6 +899,16 @@ class FidelityGateway:
             request, idempotency_key=original_key, reconcile_only=True
         ))
 
+    def fast_replica_delivery_routes(self) -> tuple[str, ...]:
+        routes = getattr(self.wrapped, "fast_replica_routes", None)
+        if callable(routes) and not self._source_compositing_enabled:
+            return tuple(routes())
+        return ()
+
+    async def edit_fast_replica_delivery(self, request: Any, parent_key: str) -> Any:
+        """Fence each independent wire order under the current page lease."""
+        return await self._bound_parent(parent_key).edit(request)
+
     def _native_bound(self, request: Any, parent: Any, token: str) -> FidelityGateway:
         from .domestic_detail.generation import wire_idempotency_key
 
@@ -974,6 +1011,10 @@ class FidelityGateway:
                 "quality": request.quality,
                 "format": request.output_format,
                 "fidelity": request.input_fidelity,
+                **(
+                    {"replica_route": request.replica_image_route}
+                    if request.replica_delivery_review else {}
+                ),
                 "sources": [
                     (s.asset_id, s.sha256, s.source_role) for s in request.sources
                 ],
@@ -1127,6 +1168,11 @@ class FidelityGateway:
                     + (
                         "\n" + REPLICA_CLAIMS_REVIEW_POLICY
                         if profile == REVIEW and fast_replica
+                        else ""
+                    )
+                    + (
+                        "\n" + REPLICA_DELIVERY_REVIEW_POLICY
+                        if profile == REVIEW and request.replica_delivery_review
                         else ""
                     )
                     + "\nInspect attached pixels, not receipts. "
@@ -3677,6 +3723,8 @@ class FidelityGateway:
             )
         feedback = None
         audit_replica_claims = bool(context.get("fast_replica"))
+        replica_delivery = audit_replica_claims and request.replica_delivery_review
+        similarity = None
         comparison_crops = any(
             source.source_role == "source_candidate_comparison"
             for source in original_sources
@@ -3696,7 +3744,8 @@ class FidelityGateway:
                 "contract_feedback": feedback,
                 "source_roles": [(s.asset_id, s.source_role) for s in original_sources],
                 "schema": response_schema(
-                    REVIEW, audit_replica_claims=audit_replica_claims
+                    REVIEW, audit_replica_claims=audit_replica_claims,
+                    replica_delivery=replica_delivery,
                 ),
                 "instruction": "Compare candidate against original authority, "
                 "including each selected design and exact visible physical text. "
@@ -3794,7 +3843,8 @@ class FidelityGateway:
                         f":{REPLICA_CLAIMS_REVIEW_VERSION}"
                         if audit_replica_claims
                         else ""
-                    ),
+                    )
+                    + (":ranked-delivery-v1" if replica_delivery else ""),
                 )
             except Exception as exc:
                 logger.warning(
@@ -3812,7 +3862,10 @@ class FidelityGateway:
                     review.payload,
                     audit_replica_claims=audit_replica_claims,
                     seller_facts=str(context["settings"].get("instruction") or ""),
+                    replica_delivery=replica_delivery,
                 )
+                if replica_delivery:
+                    similarity = review.payload["similarity"]
                 if technical["server_technical_checks_passed"] is not True:
                     accepted = False
                     if "canvas" not in failed:
@@ -3975,6 +4028,7 @@ class FidelityGateway:
                     if model_reads_source_print else {}
                 ),
                 **print_receipt,
+                **({"similarity": similarity} if replica_delivery else {}),
                 **({"detail_review_version": DETAIL_REVIEW_VERSION} if views else {}),
             },
         }
@@ -3997,7 +4051,7 @@ class FidelityGateway:
                 "changed_pixels": recolor_proof["changed_pixels"],
                 "outside_mask_changed_pixels": 0,
             }
-        if not accepted:
+        if not accepted and not replica_delivery:
             try:
                 asset_id = await self._retain(request, candidate)
             except Exception as exc:

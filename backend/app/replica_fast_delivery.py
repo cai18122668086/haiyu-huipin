@@ -1,0 +1,144 @@
+"""One bounded delivery per confirmed fast replica screen."""
+
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
+from typing import Any
+
+from .errors import ApiError
+from .provider import ProviderArtifact, ProviderOutcome
+from .provider_diagnostics import retained_request_count
+from .xinghe_agent import ImageCallResult, ImageEditRequest
+
+CORRECTION = (
+    "\nCorrect material visual differences using the original product photos. "
+    "Preserve the exact visible silhouette, attached parts, readable print and "
+    "colors. Show only angles and product details supported by those photos. "
+    "Keep the approved page purpose, copy, and canvas."
+)
+
+
+def _next_order(
+    orders: list[dict[str, Any]], routes: list[str],
+) -> tuple[str, str] | None:
+    if not orders:
+        return "initial", routes[0]
+    last = orders[-1]
+    used = {order["purpose"] for order in orders}
+    if last.get("candidate"):
+        if last["quality"] == "major" and "redraw" not in used:
+            return "redraw", last["route"]
+    elif last["can_rotate"] and "backup" not in used and len(routes) > 1:
+        return "backup", routes[1]
+    return None
+
+
+def _cost(orders: list[dict[str, Any]], field: str) -> int | None:
+    values = [order.get(field) for order in orders]
+    if not all(type(value) is int for value in values):
+        return None
+    return sum(value for value in values if isinstance(value, int))
+
+
+async def deliver_page(
+    image: ImageEditRequest,
+    delivery: dict[str, Any],
+    fallback: ProviderArtifact,
+    edit: Callable[[ImageEditRequest], Awaitable[ImageCallResult]],
+    validate: Callable[[ProviderArtifact], ProviderArtifact],
+    save: Callable[[ProviderArtifact], Awaitable[dict[str, Any]]],
+    checkpoint: Callable[[dict[str, Any]], None],
+) -> dict[str, Any]:
+    orders: list[dict[str, Any]] = delivery["orders"]
+    while True:
+        resume = bool(orders and orders[-1]["state"] == "invoked")
+        if resume:
+            order = orders[-1]
+        else:
+            next_order = _next_order(orders, delivery["routes"])
+            if next_order is None:
+                break
+            purpose, route = next_order
+            order = {
+                "purpose": purpose,
+                "route": route,
+                "key": f"{image.idempotency_key}:replica-delivery:{len(orders) + 1}",
+                "state": "invoked",
+                "correct": purpose == "redraw" or (
+                    purpose == "backup" and bool(orders and orders[-1]["correct"])
+                ),
+            }
+            orders.append(order)
+            checkpoint({"delivery": delivery})
+        child = replace(
+            image,
+            idempotency_key=order["key"],
+            replica_image_route=order["route"],
+            reconcile_only=resume,
+            replica_delivery_review=True,
+            prompt=image.prompt + (CORRECTION if order["correct"] else ""),
+        )
+        try:
+            result = await edit(child)
+        except OSError:
+            result = ImageCallResult(
+                ProviderOutcome.OUTCOME_UNKNOWN, None, None, {}, 0, None,
+                error_code="PROVIDER_TRANSPORT_FAILED",
+            )
+        raw = result.raw_usage or {}
+        audit = raw.get("metrics", {}).get("image_fidelity", {})
+        candidate = None
+        if result.artifact is not None:
+            try:
+                valid = validate(result.artifact)
+            except (ApiError, OSError):
+                pass  # A new route may still return the approved canvas.
+            else:
+                candidate = await save(valid)
+        similarity = audit.get("similarity")
+        quality = (
+            "accepted" if audit.get("accepted") is True
+            else "major" if type(similarity) is int
+            else "unverified"
+        )
+        order.update(
+            state="completed", candidate=candidate, quality=quality,
+            similarity=similarity if type(similarity) is int else 0,
+            failed_checks=audit.get("failed_checks", []),
+            can_rotate=result.error_code != "IMAGE_CONTENT_REJECTED",
+            error_code=result.error_code,
+            provider_request_id=result.provider_request_id,
+            actual_cost_micros=result.actual_cost_micros,
+            estimated_cost_micros=result.estimated_cost_micros,
+            network_requests=retained_request_count(raw),
+            reported=result.normalized_usage.get("reported", False),
+        )
+        checkpoint({"delivery": delivery})
+
+    candidates = [order for order in orders if order["candidate"]]
+    grades = {"accepted": 2, "major": 1, "unverified": 0}
+    best = max(
+        candidates, key=lambda order: (
+            grades[order["quality"]], order["similarity"], -len(order["failed_checks"]),
+        ), default=None,
+    )
+    status = (
+        "original_fallback" if best is None
+        else "delivered" if best["quality"] == "accepted"
+        else "fidelity_warning"
+    )
+    asset = best["candidate"] if best else await save(fallback)
+    selected = {
+        **asset,
+        "state": "returned",
+        "delivery_status": status,
+        "provider_request_id": best["provider_request_id"] if best else None,
+        "actual_cost_micros": _cost(orders, "actual_cost_micros"),
+        "estimated_cost_micros": _cost(orders, "estimated_cost_micros"),
+        "usage": {
+            "reported": all(order["reported"] for order in orders),
+            "network_requests": sum(order["network_requests"] for order in orders),
+            "metrics": {"delivery_status": status},
+        },
+    }
+    checkpoint(selected)
+    return selected

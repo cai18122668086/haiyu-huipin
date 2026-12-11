@@ -1795,7 +1795,15 @@ def _job_archive_snapshot(
                 409, "NATIVE_DETAIL_DELIVERY_CONTEXT_MISSING", "原始方案缺失。"
             )
         return job, plan, [], False
-    if job.type not in {
+    from .replica_fast import SKILLS as FAST_REPLICA_SKILLS
+
+    fast_replica = (
+        job.type == JobType.REFERENCE_REMIX.value
+        and job.configuration.get("replica_session_id")
+        and job.configuration.get("settings", {}).get("reference_skill")
+        in FAST_REPLICA_SKILLS.values()
+    )
+    if not fast_replica and job.type not in {
         JobType.DETAIL_PACK.value,
         JobType.AMAZON_VISUAL_SUITE.value,
         JobType.DOMESTIC_MAIN_IMAGE.value,

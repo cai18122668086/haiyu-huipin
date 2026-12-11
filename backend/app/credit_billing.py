@@ -144,6 +144,7 @@ def successful_image_credits(session: Session, job: JobRecord) -> int | None:
                 JobItemRecord.workspace_id == job.workspace_id,
                 JobItemRecord.job_id == job.id,
                 JobItemRecord.id.in_(ids),
+                JobItemRecord.result_source.is_distinct_from("source_fallback"),
                 JobItemRecord.status.in_(
                     [JobItemStatus.SUCCEEDED.value, JobItemStatus.REUSED.value]
                 ),

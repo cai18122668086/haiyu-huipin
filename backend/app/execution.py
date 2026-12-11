@@ -2501,7 +2501,11 @@ class ExecutionCoordinator:
                 attempt.status = AttemptStatus.SUCCEEDED.value
                 item.status = JobItemStatus.SUCCEEDED.value
                 item.result_source = (
-                    "mock" if effective_provider == "mock" else "generated"
+                    "source_fallback"
+                    if job.type == JobType.REFERENCE_REMIX.value
+                    and result.raw_usage.get("metrics", {}).get("delivery_status")
+                    == "original_fallback"
+                    else "mock" if effective_provider == "mock" else "generated"
                 )
                 item.error_code = None
                 item.error_message = None

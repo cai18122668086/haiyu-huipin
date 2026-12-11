@@ -111,6 +111,22 @@ def test_fast_replica_requires_and_checks_claim_evidence():
     ) == (True, [])
 
 
+def test_ranked_replica_review_passes_minor_variation_and_keeps_major_failures():
+    value = review()
+    value["checks"]["physical_artwork_text"] = {
+        "passed": False, "evidence": "Fine texture varies under softer lighting",
+    }
+    value["observable_defects"] = ["Minor print edge variations"]
+    value.update(marketing_claims=[], major_checks=[], similarity=90)
+    assert validate_review(
+        value, audit_replica_claims=True, replica_delivery=True,
+    ) == (True, [])
+    value["major_checks"] = ["protected_attributes"]
+    assert validate_review(
+        value, audit_replica_claims=True, replica_delivery=True,
+    ) == (False, ["protected_attributes"])
+
+
 @pytest.mark.parametrize("transcription", ["モモソガ", "ちいかわ", "UNREADABLE"])
 def test_independent_literal_readback_rejects_wrong_or_unknown_print(transcription):
     assert readback_matches({"text_runs": [transcription]}, preparation()) is False
