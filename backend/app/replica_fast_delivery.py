@@ -61,7 +61,7 @@ async def deliver_page(
                     break
                 # A timed-out poll is not an upstream rejection. An accepted
                 # order may finish while the spare channel is running.
-                order = next((
+                late_order = next((
                     row for row in orders
                     if row.get("provider_request_id")
                     and "last_lookup" not in row
@@ -70,8 +70,9 @@ async def deliver_page(
                         "IMAGE_RESULT_DOWNLOAD_UNCONFIRMED",
                     }
                 ), None)
-                if order is None:
+                if late_order is None:
                     break
+                order = late_order
                 late_lookup = True
             else:
                 purpose, route = next_order
