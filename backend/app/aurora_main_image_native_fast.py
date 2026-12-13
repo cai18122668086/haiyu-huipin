@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 from dataclasses import dataclass
@@ -35,7 +36,11 @@ from .models import (
 )
 from .new_detail_skill_provider import BundledSkillManifestValidator
 from .services import canonical_hash, get_ready_assets, new_id, transition_job
-from .xinghe_agent import PlannerRequest, _aurora_identity_json_schema
+from .xinghe_agent import (
+    PlannerCallResult,
+    PlannerRequest,
+    _aurora_identity_json_schema,
+)
 
 VERSION = "aurora-main-image-native-fast-v1"
 SCHEMA_VERSION = "aurora-main-image-native-fast-plan-v1"
@@ -275,23 +280,36 @@ class NativeFastMainImagePlanner(AuroraMainImagePlanner):
         gateway = self.gateway
         if gateway is None:
             raise AuroraPlanningError("Native identity gateway is unavailable")
-        result = await gateway.plan(
-            PlannerRequest(
-                workspace_id=workspace_id,
-                job_id=job_id,
-                group_key=job_id,
-                sources=sources,
-                page_count=6,
-                language="zh-CN",
-                product_name=settings["product_name"],
-                product_information=tuple(_all_facts(settings)),
-                platform_code="TAOBAO_DOMESTIC_MAIN_IMAGE",
-                size="1024x1024",
-                idempotency_key=f"{job_id}:{VERSION}:identity",
-                system_prompt=_IDENTITY_SYSTEM_PROMPT,
-                planning_profile=PROFILE,
-            )
+        route_list = getattr(gateway, "fast_replica_delivery_routes", None)
+        complete_delivery = callable(route_list) and bool(route_list())
+        identity_request = PlannerRequest(
+            workspace_id=workspace_id,
+            job_id=job_id,
+            group_key=job_id,
+            sources=sources,
+            page_count=6,
+            language="zh-CN",
+            product_name=settings["product_name"],
+            product_information=tuple(_all_facts(settings)),
+            platform_code="TAOBAO_DOMESTIC_MAIN_IMAGE",
+            size="1024x1024",
+            idempotency_key=f"{job_id}:{VERSION}:identity",
+            system_prompt=_IDENTITY_SYSTEM_PROMPT,
+            planning_profile=PROFILE,
         )
+        try:
+            pending = gateway.plan(identity_request)
+            result = (
+                await asyncio.wait_for(pending, timeout=120)
+                if complete_delivery else await pending
+            )
+        except (TimeoutError, OSError):
+            if not complete_delivery:
+                raise
+            result = PlannerCallResult(
+                None, None, None, {}, 120, None,
+                error_code="IDENTITY_PLANNING_UNAVAILABLE",
+            )
         receipt = {
             "state": "returned",
             "provider_request_id": result.provider_request_id,
@@ -325,11 +343,21 @@ class NativeFastMainImagePlanner(AuroraMainImagePlanner):
                     identity_payload
                 )
             ):
-                session.commit()
-                raise AuroraPlanningError(
-                    result.error_message
-                    or "Native product identity response is incomplete"
-                )
+                if not complete_delivery:
+                    session.commit()
+                    raise AuroraPlanningError(
+                        result.error_message
+                        or "Native product identity response is incomplete"
+                    )
+                # Keep the original images and only user-provided facts as
+                # authority when the optional visual identity plan is unavailable.
+                identity_payload = {}
+                job.configuration = {
+                    **job.configuration,
+                    "_main_image_fast_planning": {
+                        **receipt, "original_evidence_fallback": True,
+                    },
+                }
             if job.status != "planning" or job.cancel_requested_at:
                 session.commit()
                 return JobStatus(job.status)
@@ -500,11 +528,46 @@ async def finalize_delivery(session_factory: Any, storage: Any, job_id: str) -> 
                 "Native technical closure requires six delivered originals"
             )
         originals = [
-            (row[1].object_key, row[1].sha256, row[1].content_type) for row in rows
+            (asset.object_key, asset.sha256, asset.content_type) for _, asset, _ in rows
         ]
+        statuses = [link.validation.get("delivery_status") for link, _, _ in rows]
+        exceptions = any(
+            status == "original_fallback"
+            or (
+                status == "fidelity_warning"
+                and (asset.width != asset.height or asset.width < 1024)
+            )
+            for status, (_, asset, _) in zip(statuses, rows, strict=True)
+        )
+        plan_id = plan.id
         payload = copy.deepcopy(plan.payload)
         expected_hash = plan.payload_hash
         workspace_id = job.workspace_id
+    if exceptions:
+        # Native Harness rejects an original fallback or a nonconforming canvas.
+        # Verify the delivered files and record the exceptions explicitly.
+        for key, sha, _ in originals:
+            if hashlib.sha256(await storage.read_bytes(key)).hexdigest() != sha:
+                raise AuroraPlanningError("Delivered original SHA changed")
+        with session_factory() as session:
+            plan = session.get(JobPlanRecord, plan_id, with_for_update=True)
+            if plan is None or plan.payload.get("_native_final_job_id") == job_id:
+                return
+            if plan.payload_hash != expected_hash:
+                raise AuroraPlanningError("Native plan changed during file delivery")
+            value = {
+                **plan.payload,
+                "_native_final_job_id": job_id,
+                "harness_state": "DELIVERED_WITH_EXCEPTIONS",
+                "technical_delivery": {
+                    "status": "COMPLETE_WITH_EXCEPTIONS", "page_count": 6,
+                    "sha256": [record[1] for record in originals],
+                    "delivery_statuses": statuses, "set_audit_performed": False,
+                },
+            }
+            plan.payload, plan.payload_hash = value, canonical_hash(value)
+            session.commit()
+        return
     configured = Path(payload["_native_workspace"]).resolve()
     root = configured.parent / job_id / "technical-delivery" / new_id("closure")
     root.mkdir(parents=True, exist_ok=True)
@@ -598,6 +661,7 @@ async def finalize_delivery(session_factory: Any, storage: Any, job_id: str) -> 
                 "visual_review": "NOT_REVIEWED",
                 "page_count": 6,
                 "sha256": [item[1] for item in originals],
+                "delivery_statuses": statuses,
                 "set_audit_performed": False,
             },
         }

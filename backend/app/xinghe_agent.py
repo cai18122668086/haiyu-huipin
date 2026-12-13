@@ -653,6 +653,7 @@ class ImageEditRequest:
     haiyu_native_canvas: str | None = None
     replica_image_route: str | None = None
     replica_delivery_review: bool = False
+    backup_prompt: str | None = None
 
 
 @dataclass(frozen=True)
@@ -3150,6 +3151,18 @@ class TengliOpenAICompatibleGateway:
             for route_index, route in enumerate(routes):
                 route_fields = list(fields)
                 route_files = files
+                if (
+                    request.replica_delivery_review
+                    and route.image_model in {"image-2.5-sunburst", "image-1k-2k-4k-th"}
+                    and urlparse(route.image_base_url).hostname == "api.haiyushuke.com"
+                ):
+                    # Jitu accepts at most 4000 characters and its edit defaults
+                    # are the verified profile for the alternate binding.
+                    route_fields = [
+                        (key, request.backup_prompt if key == "prompt" and request.backup_prompt else val)
+                        for key, val in route_fields
+                        if key not in {"quality", "input_fidelity"}
+                    ]
                 if (
                     request.haiyu_native_canvas
                     and urlparse(route.image_base_url).hostname == "api.haiyushuke.com"

@@ -40,6 +40,7 @@ from .domain import (
     JobStatus,
     WorkspaceStatus,
 )
+from .errors import ApiError
 from .models import (
     AssetRecord,
     JobAssetRecord,
@@ -459,6 +460,12 @@ class XingheSingleImageProvider:
                 sources=sources,
             )
 
+        route_list = getattr(self.gateway, "fast_replica_delivery_routes", None)
+        complete_delivery = (
+            envelope.operation in {"product_image", "creative_image"}
+            and callable(route_list) and bool(route_list())
+        )
+        planning_fallback = None
         try:
             direct_prompt = envelope.prompt_input.get("execution_mode") == "direct_prompt"
             creative_planning = envelope.prompt_input.get("planning_mode") in {"creative", "reference"}
@@ -537,7 +544,13 @@ class XingheSingleImageProvider:
             if not direct_prompt and not creative_analysis:
                 prompt = self._compile_prompt(envelope, protocol, reference_analysis=analysis)
         except SingleImageProviderError as exc:
-            return self._rejection(exc.code, str(exc), raw_usage=exc.raw_usage)
+            if not complete_delivery or exc.code not in {
+                "CREATIVE_VISUAL_ANALYSIS_FAILED", "CREATIVE_VISUAL_ANALYSIS_INVALID",
+            }:
+                return self._rejection(exc.code, str(exc), raw_usage=exc.raw_usage)
+            planning_fallback = (exc.raw_usage or {}).get("creative_planning", {})
+            creative_analysis = None
+            prompt = self._compile_prompt(envelope, protocol)
         except Exception as exc:
             return self._rejection(
                 "REFERENCE_VISUAL_ANALYSIS_FAILED",
@@ -566,6 +579,32 @@ class XingheSingleImageProvider:
         started_at = asyncio.get_running_loop().time()
         async with self._semaphore:
             try:
+                if complete_delivery:
+                    from .image_delivery import deliver_image
+
+                    def validate(artifact: ProviderArtifact) -> ProviderArtifact:
+                        width, height = envelope.target.dimensions
+                        if abs((artifact.width / artifact.height) / (width / height) - 1) > 0.01:
+                            raise ApiError(502, "IMAGE_CANVAS_DEVIATION", "成图画幅与目标有偏差。")
+                        return _target_artifact(
+                            artifact, envelope.target, skill_id=envelope.skill_id
+                        )
+
+                    result = await deliver_image(
+                        self.gateway, image_request, validate,
+                        (
+                            f"Operation: {envelope.operation}.",
+                            *(f"{k}: {v}" for k, v in envelope.prompt_input.items() if v),
+                        ),
+                    )
+                    return replace(
+                        result, provider_name=self.name, model_name=self.model,
+                        pricing_version=self.pricing_version,
+                        raw_usage={
+                            **result.raw_usage,
+                            **({"creative_planning_fallback": planning_fallback} if planning_fallback is not None else {}),
+                        },
+                    )
                 call_result = await self.gateway.edit(image_request)
             except Exception as exc:
                 elapsed = asyncio.get_running_loop().time() - started_at

@@ -527,7 +527,11 @@ def test_partial_retry_reserves_only_runnable_provider_requests(
     expected_requests = (
         51 if job_type == JobType.AMAZON_VISUAL_SUITE else selected_count * 2
     )
-    if fidelity_enabled:
+    if fidelity_enabled and job_type == JobType.PRODUCT_IMAGE:
+        # Original-reference delivery can order an initial image, a replacement
+        # channel and a redraw, with up to two reviews per order.
+        expected_requests = selected_count * (3 + 6)
+    elif fidelity_enabled:
         expected_requests += selected_count * 5
     assert reservation["provider_request_count"] == expected_requests
     assert reservation["job"].expected_item_count == total_items

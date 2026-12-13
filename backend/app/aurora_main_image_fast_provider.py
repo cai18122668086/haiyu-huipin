@@ -422,6 +422,45 @@ class FastMainImageProvider:
                         source_role="product_reference",
                     )
                 )
+            route_list = getattr(self.gateway, "fast_replica_delivery_routes", None)
+            if callable(route_list) and route_list():
+                with self.session_factory() as session:
+                    job = session.get(JobRecord, request.job_id)
+                    receipts = job.configuration.get(RECEIPTS_KEY, {})
+                    legacy = receipts.get(str(page["page_index"]))
+                # An earlier legacy invocation may already own a paid request.
+                if not legacy:
+                    from .image_delivery import deliver_image
+
+                    return await deliver_image(
+                        self.gateway,
+                        ImageEditRequest(
+                            workspace_id=request.workspace_id,
+                            job_id=request.job_id,
+                            job_item_id=request.job_item_id,
+                            attempt_id=request.attempt_id,
+                            page_number=page["page_index"] + 1,
+                            group_key=f"main-image-{page['page_index']}",
+                            sources=tuple(sources),
+                            prompt=image_prompt(plan, page),
+                            quality="high",
+                            idempotency_key=request.idempotency_key,
+                            size="1024x1024",
+                            output_format="png",
+                        ),
+                        lambda artifact: self._artifact(
+                            artifact.payload, plan["canvas"]
+                        ),
+                        (
+                            f"Page purpose: {page['page_role']}.",
+                            reference and reference["visible_evidence"],
+                            plan["user_facts"].get("instruction")
+                            if isinstance(plan["user_facts"], dict) else None,
+                            page.get("main_selling_point"),
+                            page.get("composition_and_subject"),
+                            *plan["confirmed_facts"],
+                        ),
+                    )
             cached = self._claim(plan, page, request)
             while cached:
                 data = await self.storage.read_bytes(cached["object_key"])

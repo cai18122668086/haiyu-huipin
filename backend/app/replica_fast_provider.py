@@ -32,7 +32,7 @@ from .replica_fast import (
     source_binding,
 )
 from .services import get_ready_assets
-from .storage import ValidatedImage
+from .storage import ValidatedImage, _display_size
 from .xinghe_agent import ImageCallResult, ImageEditRequest, SourceImage, XingheGateway
 
 logger = logging.getLogger(__name__)
@@ -296,7 +296,7 @@ class FastReplicaProvider:
     def _artifact(data: bytes, canvas: list[int]) -> ProviderArtifact:
         with Image.open(BytesIO(data)) as image:
             image.load()
-            w, h = image.size
+            w, h = _display_size(image)
             fmt = image.format
         if (
             fmt not in {"PNG", "JPEG", "WEBP"}
@@ -397,8 +397,19 @@ class FastReplicaProvider:
             ).edit_fast_replica_delivery(child, request.idempotency_key)
             return result
 
+        from .image_delivery import backup_prompt
+
+        alternate = backup_prompt(image, (
+            f"Preserve the approved {unit['page_duty']} page purpose.",
+            {"render_only": unit["visible_copy"]},
+            {"product_evidence": unit.get("product_evidence", []),
+             "sources": [source.asset_id for source in image.sources]},
+            unit["visual_plan"],
+            unit["forbidden_elements"],
+        ))
         selected = await deliver_page(
-            image, delivery, fallback, edit, validate, save, checkpoint,
+            replace(image, backup_prompt=alternate), delivery, fallback,
+            edit, validate, save, checkpoint,
         )
         return await self._read_delivery(selected, reused=False)
 

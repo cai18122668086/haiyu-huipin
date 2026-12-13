@@ -190,7 +190,15 @@ def test_complete_delivery_rotates_redraws_chooses_best_and_exports_in_order(cli
         async def edit_fast_replica_delivery(self, req, parent_key):
             assert req.idempotency_key.startswith(parent_key + ":replica-delivery:")
             assert req.replica_delivery_review and req.single_dispatch
-            assert not req.reconcile_only
+            if req.reconcile_only:
+                assert req.group_key == "F004"
+                assert req.idempotency_key in {
+                    order.idempotency_key for order in self.orders[req.group_key]
+                }
+                return ImageCallResult(
+                    ProviderOutcome.OUTCOME_UNKNOWN, None, {}, {}, 0.1, 0,
+                    error_code="IMAGE_TASK_QUERY_UNCONFIRMED",
+                )
             self.orders[req.group_key].append(req)
             attempt = len(self.orders[req.group_key])
             if req.group_key == "F004" or (req.group_key == "F002" and attempt == 1):
@@ -264,7 +272,8 @@ def test_complete_delivery_rotates_redraws_chooses_best_and_exports_in_order(cli
         ] == [asset["validation"]["sha256"] for asset in assets]
 
 
-def test_complete_delivery_resumes_the_same_wire_order_before_using_backup():
+@pytest.mark.parametrize("late_image", [False, True])
+def test_complete_delivery_resumes_the_same_wire_order_before_using_backup(late_image):
     from app.replica_fast_delivery import deliver_page
     from app.xinghe_agent import ImageEditRequest
 
@@ -288,6 +297,12 @@ def test_complete_delivery_resumes_the_same_wire_order_before_using_backup():
 
     async def edit(child):
         calls.append(child)
+        if late_image and len(calls) == 3:
+            return ImageCallResult(
+                ProviderOutcome.SUCCEEDED, "original-task",
+                {"metrics": {"image_fidelity": {"accepted": True, "similarity": 92}}},
+                {}, 1, 0, artifact=asset,
+            )
         return ImageCallResult(
             ProviderOutcome.OUTCOME_UNKNOWN, "original-task", {}, {}, 1, None,
             error_code="IMAGE_TASK_QUERY_UNCONFIRMED",
@@ -303,9 +318,15 @@ def test_complete_delivery_resumes_the_same_wire_order_before_using_backup():
     ))
     assert calls[0].reconcile_only and calls[0].idempotency_key == "first-wire-order"
     assert calls[1].replica_image_route == "backup" and not calls[1].reconcile_only
-    assert len(calls) == 2
+    assert len(calls) == (3 if late_image else 4)
+    assert sum(not call.reconcile_only for call in calls) == 1
+    assert calls[2].reconcile_only and calls[2].idempotency_key == "first-wire-order"
+    if not late_image:
+        assert calls[3].reconcile_only
+        assert calls[3].idempotency_key == calls[1].idempotency_key
     assert receipts[1]["delivery"]["orders"][1]["state"] == "invoked"
-    assert result["delivery_status"] == "original_fallback"
+    expected = "delivered" if late_image else "original_fallback"
+    assert result["delivery_status"] == expected
 
 
 @pytest.mark.parametrize("method", ["exact", "style"])
