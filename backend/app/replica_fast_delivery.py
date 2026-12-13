@@ -51,29 +51,49 @@ async def deliver_page(
     orders: list[dict[str, Any]] = delivery["orders"]
     while True:
         resume = bool(orders and orders[-1]["state"] == "invoked")
+        late_lookup = False
         if resume:
             order = orders[-1]
         else:
             next_order = _next_order(orders, delivery["routes"])
             if next_order is None:
-                break
-            purpose, route = next_order
-            order = {
-                "purpose": purpose,
-                "route": route,
-                "key": f"{image.idempotency_key}:replica-delivery:{len(orders) + 1}",
-                "state": "invoked",
-                "correct": purpose == "redraw" or (
-                    purpose == "backup" and bool(orders and orders[-1]["correct"])
-                ),
-            }
-            orders.append(order)
-            checkpoint({"delivery": delivery})
+                if any(row.get("candidate") for row in orders):
+                    break
+                # A timed-out poll is not an upstream rejection. An accepted
+                # order may finish while the spare channel is running.
+                order = next((
+                    row for row in orders
+                    if row.get("provider_request_id")
+                    and "last_lookup" not in row
+                    and row["error_code"] in {
+                        "IMAGE_TASK_QUERY_UNCONFIRMED",
+                        "IMAGE_RESULT_DOWNLOAD_UNCONFIRMED",
+                    }
+                ), None)
+                if order is None:
+                    break
+                late_lookup = True
+            else:
+                purpose, route = next_order
+                order = {
+                    "purpose": purpose,
+                    "route": route,
+                    "key": (
+                        f"{image.idempotency_key}:replica-delivery:{len(orders) + 1}"
+                    ),
+                    "state": "invoked",
+                    "correct": purpose == "redraw" or (
+                        purpose == "backup"
+                        and bool(orders and orders[-1]["correct"])
+                    ),
+                }
+                orders.append(order)
+                checkpoint({"delivery": delivery})
         child = replace(
             image,
             idempotency_key=order["key"],
             replica_image_route=order["route"],
-            reconcile_only=resume,
+            reconcile_only=resume or late_lookup,
             single_dispatch=True,
             replica_delivery_review=True,
             haiyu_native_canvas=(
@@ -108,6 +128,12 @@ async def deliver_page(
                 pass
             else:
                 candidate = await save(valid)
+        if late_lookup:
+            order["last_lookup"] = "returned" if candidate else result.error_code
+            if not candidate:
+                order["network_requests"] += retained_request_count(raw)
+                checkpoint({"delivery": delivery})
+                continue
         similarity = audit.get("similarity")
         quality = (
             "major" if format_deviation
@@ -123,13 +149,31 @@ async def deliver_page(
             )),
             can_rotate=result.error_code != "IMAGE_CONTENT_REJECTED",
             error_code=result.error_code,
-            provider_request_id=result.provider_request_id,
-            actual_cost_micros=result.actual_cost_micros,
-            estimated_cost_micros=result.estimated_cost_micros,
-            network_requests=retained_request_count(raw),
+            provider_request_id=(
+                result.provider_request_id or order.get("provider_request_id")
+            ),
+            actual_cost_micros=(
+                _cost(
+                    [order, {"actual_cost_micros": result.actual_cost_micros}],
+                    "actual_cost_micros",
+                )
+                if late_lookup else result.actual_cost_micros
+            ),
+            estimated_cost_micros=(
+                _cost(
+                    [order, {"estimated_cost_micros": result.estimated_cost_micros}],
+                    "estimated_cost_micros",
+                )
+                if late_lookup else result.estimated_cost_micros
+            ),
+            network_requests=retained_request_count(raw) + (
+                order["network_requests"] if late_lookup else 0
+            ),
             reported=result.normalized_usage.get("reported", False),
         )
         checkpoint({"delivery": delivery})
+        if late_lookup:
+            break
 
     candidates = [order for order in orders if order["candidate"]]
     grades = {"accepted": 2, "major": 1, "unverified": 0}
