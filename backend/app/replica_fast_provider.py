@@ -32,7 +32,7 @@ from .replica_fast import (
     source_binding,
 )
 from .services import get_ready_assets
-from .storage import ValidatedImage
+from .storage import ValidatedImage, _display_size
 from .xinghe_agent import ImageCallResult, ImageEditRequest, SourceImage, XingheGateway
 
 logger = logging.getLogger(__name__)
@@ -296,7 +296,7 @@ class FastReplicaProvider:
     def _artifact(data: bytes, canvas: list[int]) -> ProviderArtifact:
         with Image.open(BytesIO(data)) as image:
             image.load()
-            w, h = image.size
+            w, h = _display_size(image)
             fmt = image.format
         if (
             fmt not in {"PNG", "JPEG", "WEBP"}

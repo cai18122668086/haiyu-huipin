@@ -6,17 +6,14 @@ import hashlib
 import json
 from collections.abc import Callable, Iterable
 from dataclasses import replace
-from io import BytesIO
 from typing import TYPE_CHECKING, Any
-
-from PIL import Image
 
 from .errors import ApiError
 from .models import JobAttemptRecord, JobItemRecord, JobRecord, utc_now
 from .provider import ProviderArtifact, ProviderOutcome, ProviderResult
 from .replica_fast_delivery import deliver_page
 from .services import canonical_hash
-from .storage import ValidatedImage
+from .storage import ValidatedImage, _verified_raster_header
 
 if TYPE_CHECKING:
     from .xinghe_agent import ImageEditRequest
@@ -68,10 +65,8 @@ def original_artifact(image: ImageEditRequest) -> ProviderArtifact:
     )
     if source is None:
         raise ValueError("No authorized original product image")
-    with Image.open(BytesIO(source.payload)) as raster:
-        raster.load()
-        width, height = raster.size
-        mime, suffix = FORMATS[raster.format or ""]
+    raster_format, width, height = _verified_raster_header(source.payload)
+    mime, suffix = FORMATS[raster_format]
     return ProviderArtifact(
         payload=source.payload,
         filename=f"original.{suffix}",
@@ -154,15 +149,9 @@ async def deliver_image(
 
     async def save(artifact: ProviderArtifact) -> dict[str, Any]:
         data = artifact.payload
-        with Image.open(BytesIO(data)) as raster:
-            raster.load()
-            mime, suffix = FORMATS[raster.format or ""]
-            width, height = raster.size
-        if (width, height, mime) != (
-            artifact.width,
-            artifact.height,
-            artifact.content_type,
-        ):
+        raster_format, width, height = _verified_raster_header(data)
+        mime, suffix = FORMATS[raster_format]
+        if mime != artifact.content_type:
             raise ValueError("Image metadata changed before delivery")
         key = f"{prefix}{artifact.sha256}.{suffix}"
         await gateway.storage.save_validated(

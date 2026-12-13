@@ -3,8 +3,10 @@
 import asyncio
 import hashlib
 from copy import deepcopy
+from io import BytesIO
 
 import pytest
+from PIL import Image
 
 from app.aurora_main_image_fast_provider import (
     NATIVE_SCHEMA_VERSION,
@@ -13,9 +15,12 @@ from app.aurora_main_image_fast_provider import (
     generation_hash,
     image_prompt,
 )
+from app.image_delivery import original_artifact
 from app.image_fidelity import FidelityGateway
 from app.models import AssetRecord
 from app.provider import ProviderOutcome
+from app.storage import ValidatedImage, validate_prepared_image
+from app.xinghe_agent import ImageEditRequest, SourceImage
 
 from .test_aurora_main_image_native_delivery import Gateway, persist, receipt, setup
 from .test_image_fidelity import review
@@ -66,6 +71,54 @@ def native_persist(client, plan, **kwargs):
         speed="native_fast",
         schema_version=NATIVE_SCHEMA_VERSION,
         **kwargs,
+    )
+
+
+def test_source_fallback_keeps_rotated_original_bytes_and_display_dimensions():
+    data = BytesIO()
+    original = Image.new("RGB", (90, 60), "blue")
+    exif = original.getexif()
+    exif[274] = 6
+    original.save(data, format="JPEG", exif=exif)
+    payload = data.getvalue()
+    digest = hashlib.sha256(payload).hexdigest()
+    source = SourceImage(
+        "asset",
+        "main",
+        "source.jpg",
+        "image/jpeg",
+        digest,
+        payload,
+        source_role="product_reference",
+    )
+    request = ImageEditRequest(
+        "workspace",
+        "job",
+        "item",
+        "attempt",
+        1,
+        "main",
+        (source,),
+        "authorized prompt",
+        "high",
+        "parent-key",
+        "1024x1024",
+    )
+    artifact = original_artifact(request)
+    assert (artifact.width, artifact.height) == (60, 90)
+    assert artifact.payload == payload
+    validate_prepared_image(
+        ValidatedImage(
+            payload=artifact.payload,
+            filename=artifact.filename,
+            content_type=artifact.content_type,
+            width=artifact.width,
+            height=artifact.height,
+            object_key="workspace/source.jpg",
+            sha256=artifact.sha256,
+        ),
+        max_bytes=8192,
+        max_pixels=10000,
     )
 
 

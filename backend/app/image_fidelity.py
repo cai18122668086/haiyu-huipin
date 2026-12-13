@@ -239,7 +239,12 @@ def technical_contract(
 ) -> dict[str, Any]:
     with Image.open(BytesIO(artifact.payload)) as image:
         image.load()
-        width, height = image.size
+        if getattr(request, "replica_delivery_review", False):
+            from .storage import _display_size
+
+            width, height = _display_size(image)
+        else:
+            width, height = image.size
         alpha_min = (
             image.getchannel("A").getextrema()[0] if "A" in image.getbands() else 255
         )
@@ -931,6 +936,14 @@ class FidelityGateway:
         result = await self.wrapped.edit(request)
         if result.artifact is None:
             return result
+        from .storage import _verified_raster_header
+
+        artifact = result.artifact
+        _, width, height = _verified_raster_header(artifact.payload)
+        if (width, height) != (artifact.width, artifact.height):
+            result = replace(
+                result, artifact=replace(artifact, width=width, height=height)
+            )
         return await self._review(
             request, context, request.sources, None, [], result,
             model_reads_source_print=True,
