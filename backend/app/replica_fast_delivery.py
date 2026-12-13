@@ -1,4 +1,4 @@
-"""One bounded delivery per confirmed fast replica screen."""
+"""Select one deliverable per image page using a bounded set of orders."""
 
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
@@ -74,11 +74,16 @@ async def deliver_page(
             idempotency_key=order["key"],
             replica_image_route=order["route"],
             reconcile_only=resume,
+            single_dispatch=True,
             replica_delivery_review=True,
             haiyu_native_canvas=(
                 "auto" if order["route"] != delivery["routes"][0] else None
             ),
             prompt=image.prompt + (CORRECTION if order["correct"] else ""),
+            backup_prompt=(
+                image.backup_prompt + (CORRECTION if order["correct"] else "")
+                if image.backup_prompt else None
+            ),
         )
         try:
             result = await edit(child)
@@ -149,7 +154,14 @@ async def deliver_page(
         "usage": {
             "reported": all(order["reported"] for order in orders),
             "network_requests": sum(order["network_requests"] for order in orders),
-            "metrics": {"delivery_status": status},
+            "metrics": {
+                "delivery_status": status,
+                "image_fidelity": {
+                    "accepted": bool(best and best["quality"] == "accepted"),
+                    "similarity": best["similarity"] if best else None,
+                    "failed_checks": best["failed_checks"] if best else [],
+                },
+            },
         },
     }
     checkpoint(selected)

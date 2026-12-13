@@ -2011,9 +2011,14 @@ class ExecutionCoordinator:
         attempt.error_code = "PROVIDER_OUTCOME_UNKNOWN"
         attempt.error_message = "Worker lease expired after provider invocation."
         attempt.finished_at = now
+        from .image_delivery import RECEIPT_KEY
         from .replica_image_recovery import MAX_RESUMPTIONS, job_available
 
-        if attempt.attempt_no <= MAX_RESUMPTIONS and job_available(session, job):
+        delivery = item.configuration.get(RECEIPT_KEY, {})
+        resumable = delivery.get("scope") == [job.id, item.id]
+        if attempt.attempt_no <= MAX_RESUMPTIONS and (
+            resumable or job_available(session, job)
+        ):
             item.status = JobItemStatus.PENDING.value
             item.stage = "retrying_original_image_task"
             item.error_code = "PROVIDER_OUTCOME_UNKNOWN"
@@ -2419,8 +2424,16 @@ class ExecutionCoordinator:
             ):
                 return False
 
+            result_metrics = result.raw_usage.get("metrics", {})
+            delivery_status = result_metrics.get("delivery_status")
+            preserve_original = delivery_status == "original_fallback" or (
+                delivery_status == "fidelity_warning"
+                and "canvas" in result_metrics.get("image_fidelity", {}).get(
+                    "failed_checks", ()
+                )
+            )
             expected_dimensions = (
-                None if self._fast_main_image_record(job)
+                None if preserve_original or self._fast_main_image_record(job)
                 else _expected_delivery_dimensions(item, result, job)
             )
             if (
@@ -2502,9 +2515,7 @@ class ExecutionCoordinator:
                 item.status = JobItemStatus.SUCCEEDED.value
                 item.result_source = (
                     "source_fallback"
-                    if job.type == JobType.REFERENCE_REMIX.value
-                    and result.raw_usage.get("metrics", {}).get("delivery_status")
-                    == "original_fallback"
+                    if delivery_status == "original_fallback"
                     else "mock" if effective_provider == "mock" else "generated"
                 )
                 item.error_code = None

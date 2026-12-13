@@ -86,7 +86,7 @@ DETAIL_REVIEW_VERSION = "garment-pose-review-v2"
 GARMENT_REVIEW_VERSION = "garment-count-review-v1"
 REPLICA_CLAIMS_REVIEW_VERSION = "replica-claims-review-v2"
 REPLICA_DELIVERY_REVIEW_POLICY = (
-    "For this fast replica, distinguish a material deviation from normal visual "
+    "For this image delivery, distinguish a material deviation from normal visual "
     "variation. In major_checks, list only failed checks with a visible material "
     "error: incorrect product, silhouette, color, missing or added meaningful "
     "parts, wrong readable marks, invented construction, or a missed page task. "
@@ -905,9 +905,44 @@ class FidelityGateway:
             return tuple(routes())
         return ()
 
+    def prepare_original_delivery(self, request: Any, alternate_prompt: str) -> Any:
+        instruction = (
+            "\nUse the attached original product photos as visual authority. "
+            "Preserve the actual outline, readable artwork and lettering, visible "
+            "parts and quantities. When the originals lack a clear view or legible "
+            "text, show only the visible exterior and retain the appearance of "
+            "unreadable marks. Never invent concealed structure, accessories, "
+            "endorsements or factual claims."
+        )
+        return replace(
+            request, prompt=request.prompt + instruction,
+            backup_prompt=alternate_prompt,
+            preserve_provider_artifact=True, single_dispatch=True,
+        )
+
+    async def review_original_delivery(self, request: Any) -> Any:
+        """Submit the original bytes and use the visual review to rank the result."""
+        context = self._context(request)
+        if any(
+            hashlib.sha256(source.payload).hexdigest() != source.sha256
+            for source in request.sources
+        ):
+            raise ValueError("Image fidelity source hash changed")
+        result = await self.wrapped.edit(request)
+        if result.artifact is None:
+            return result
+        return await self._review(
+            request, context, request.sources, None, [], result,
+            model_reads_source_print=True,
+        )
+
     async def edit_fast_replica_delivery(self, request: Any, parent_key: str) -> Any:
-        """Fence each independent wire order under the current page lease."""
-        return await self._bound_parent(parent_key).edit(request)
+        """Reconcile legacy wire contracts and send originals for new orders."""
+        if request.reconcile_only:
+            bound = self._bound_parent(parent_key)
+            if bound._frozen(request) is not None:
+                return await bound.edit(request)
+        return await self.review_original_delivery(request)
 
     def _native_bound(self, request: Any, parent: Any, token: str) -> FidelityGateway:
         from .domestic_detail.generation import wire_idempotency_key
@@ -3723,7 +3758,7 @@ class FidelityGateway:
             )
         feedback = None
         audit_replica_claims = bool(context.get("fast_replica"))
-        replica_delivery = audit_replica_claims and request.replica_delivery_review
+        replica_delivery = request.replica_delivery_review
         similarity = None
         comparison_crops = any(
             source.source_role == "source_candidate_comparison"

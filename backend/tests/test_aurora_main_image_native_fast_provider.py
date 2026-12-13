@@ -13,10 +13,12 @@ from app.aurora_main_image_fast_provider import (
     generation_hash,
     image_prompt,
 )
+from app.image_fidelity import FidelityGateway
 from app.models import AssetRecord
 from app.provider import ProviderOutcome
 
 from .test_aurora_main_image_native_delivery import Gateway, persist, receipt, setup
+from .test_image_fidelity import review
 from .test_replica import upload
 
 
@@ -65,6 +67,52 @@ def native_persist(client, plan, **kwargs):
         schema_version=NATIVE_SCHEMA_VERSION,
         **kwargs,
     )
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected_routes", "status"),
+    [
+        (ProviderOutcome.FAILED, ["primary", "image-backup-1"], "original_fallback"),
+        (ProviderOutcome.SUCCEEDED, ["primary", "primary"], "fidelity_warning"),
+    ],
+)
+def test_native_main_complete_delivery(
+    client, monkeypatch, outcome, expected_routes, status
+):
+    from app.xinghe_agent import PlannerCallResult
+
+    class DeliveryGateway(Gateway):
+        def fast_replica_routes(self):
+            return ("primary", "image-backup-1")
+
+        async def plan(self, request):
+            assert request.planning_profile == "image_fidelity_review"
+            verdict = review()
+            verdict.update(major_checks=["protected_attributes"], similarity=80)
+            return PlannerCallResult(verdict, None, {}, {}, 0.01, 0)
+
+    wrapped = DeliveryGateway(outcome=outcome)
+    provider, _, request, plan = native_setup(client, monkeypatch, wrapped)
+    state = client.app.state
+    provider.gateway = FidelityGateway(wrapped, state.session_factory, state.storage)
+    plan["pages"][0]["prompt"] += "保留产品可见细节" * 900
+    request = native_persist(client, plan)
+
+    result = asyncio.run(provider.execute(request))
+    assert result.outcome == ProviderOutcome.SUCCEEDED
+    assert result.raw_usage["metrics"]["delivery_status"] == status
+    assert [call.replica_image_route for call in wrapped.requests] == expected_routes
+    assert len({call.idempotency_key for call in wrapped.requests}) == 2
+    assert all(len(call.backup_prompt) <= 3800 for call in wrapped.requests)
+    assert all(
+        [source.asset_id for source in call.sources]
+        == plan["pages"][0]["source_asset_ids"]
+        for call in wrapped.requests
+    )
+    if status == "original_fallback":
+        assert result.artifact.payload == wrapped.requests[0].sources[0].payload
+    assert asyncio.run(provider.execute(request)).artifact == result.artifact
+    assert len(wrapped.requests) == 2
 
 
 def test_native_prompt_exact_bytes_ordered_sources_and_high_quality(

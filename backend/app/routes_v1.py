@@ -4724,7 +4724,47 @@ def _reserve_real_provider_job_if_enabled(
         if isinstance(groups, list):
             group_count = len(groups)
     image_cost = int(job.estimated_cost_max_micros or 0)
-    if job.type == JobType.AMAZON_VISUAL_SUITE.value:
+    complete_delivery = (
+        getattr(settings, "image_fidelity_review_enabled", False)
+        and not getattr(settings, "image_fidelity_source_compositing_enabled", False)
+        and (
+            job.type in {JobType.PRODUCT_IMAGE.value, JobType.CREATIVE_IMAGE.value}
+            or (
+                job.type == JobType.DOMESTIC_MAIN_IMAGE.value
+                and (configuration.get("settings") or {}).get("main_image_speed")
+                == "native_fast"
+            )
+            or (
+                job.type == JobType.REFERENCE_REMIX.value
+                and (configuration.get("settings") or {}).get("reference_skill")
+                in {
+                    "aurora-ecommerce-reference-remix-fast",
+                    "all-category-style-benchmark-still-fast",
+                }
+            )
+        )
+    )
+    if complete_delivery:
+        item_count = (
+            job.expected_item_count
+            if runnable_item_count is None else runnable_item_count
+        )
+        planner_calls = (
+            3 * item_count if job.type == JobType.CREATIVE_IMAGE.value
+            else int(
+                job.type == JobType.DOMESTIC_MAIN_IMAGE.value
+                and runnable_item_count is None
+            )
+        )
+        # One initial order, one channel replacement, one visual redraw, and
+        # two attempts to obtain a structured audit for any returned image.
+        review_calls = 6 * item_count
+        estimated_cost = image_cost * 3 + settings.tengli_planner_reserve_micros * (
+            planner_calls + review_calls
+        )
+        provider_requests = item_count * 3 + planner_calls + review_calls
+        group_count = planner_calls
+    elif job.type == JobType.AMAZON_VISUAL_SUITE.value:
         job_id = getattr(job, "id", None)
         reusable_plan = (
             session.scalar(
@@ -4865,6 +4905,7 @@ def _reserve_real_provider_job_if_enabled(
         provider_requests = 6
     if (
         getattr(settings, "image_fidelity_review_enabled", False)
+        and not complete_delivery
         and job.type != JobType.LOCAL_EDIT.value
     ):
         fidelity_items = (
