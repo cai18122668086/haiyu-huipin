@@ -230,13 +230,7 @@ function shouldShowAmazonBusinessQuality(
   jobStatus: string | undefined,
   qualityStatus: AmazonBusinessQualityStatus,
 ) {
-  return (
-    jobStatus === "completed" ||
-    (
-      jobStatus === "partial" &&
-      (qualityStatus === "failed" || qualityStatus === "review_infrastructure_failed")
-    )
-  );
+  return jobStatus === "partial" && qualityStatus === "failed";
 }
 
 function isPreservedAmazonReviewInfrastructureBlocker(

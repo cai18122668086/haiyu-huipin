@@ -565,6 +565,40 @@ async def _cancel_during_provider_call_scenario(
         )
 
 
+@pytest.mark.parametrize("redraw_succeeds", [True, False])
+def test_suite_delivers_without_another_review_after_one_redraw(
+    client: TestClient, redraw_succeeds: bool,
+) -> None:
+    snapshot = _seed_snapshot(client, "deliver-after-redraw")
+    gateway = _ImmediateGateway(result=_finding_result())
+    service = _service(
+        client, gateway, snapshot, worker_id="review-once",
+        enforce_delivery=True, max_review_rounds=2,
+    )
+    assert asyncio.run(service.review(snapshot.job_id)).action == "retry_items"
+    assert asyncio.run(service.review(snapshot.job_id)).action == "in_progress"
+    first = snapshot.outputs[0]
+    if redraw_succeeds:
+        regenerated = _replace_output(
+            client, snapshot, item_key=first.item_key, generation=1,
+        )
+        expected_link = regenerated.outputs[0].job_asset_id
+    else:
+        with client.app.state.session_factory() as session:
+            item = session.get(JobItemRecord, first.item_id)
+            item.status = JobItemStatus.FAILED.value
+            item.error_code = "IMAGE_ASYNC_TASK_FAILED"
+            session.commit()
+        expected_link = first.job_asset_id
+
+    assert asyncio.run(service.review(snapshot.job_id)).action == "delivered"
+    assert asyncio.run(service.review(snapshot.job_id)).action == "delivered"
+    assert len(gateway.calls) == 1
+    with client.app.state.session_factory() as session:
+        assert session.get(JobAssetRecord, expected_link).is_deliverable
+        assert session.get(JobItemRecord, first.item_id).error_code is None
+
+
 @pytest.mark.parametrize("result_kind", ["apply", "unavailable"])
 def test_terminal_job_rejects_review_mutations(
     client: TestClient, result_kind: str

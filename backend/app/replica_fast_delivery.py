@@ -6,7 +6,7 @@ from typing import Any
 
 from .errors import ApiError
 from .provider import ProviderArtifact, ProviderOutcome
-from .provider_diagnostics import retained_request_count
+from .provider_diagnostics import fidelity_needs_redraw, retained_request_count
 from .xinghe_agent import ImageCallResult, ImageEditRequest
 
 CORRECTION = (
@@ -24,8 +24,10 @@ def _next_order(
         return "initial", routes[0]
     last = orders[-1]
     used = {order["purpose"] for order in orders}
+    if "redraw" in used:
+        return None
     if last.get("candidate"):
-        if last["quality"] == "major" and "redraw" not in used:
+        if last["quality"] == "major":
             return "redraw", last["route"]
     elif last["can_rotate"] and "backup" not in used and len(routes) > 1:
         return "backup", routes[1]
@@ -97,6 +99,7 @@ async def deliver_page(
             reconcile_only=resume or late_lookup,
             single_dispatch=True,
             replica_delivery_review=True,
+            skip_fidelity_review=order["correct"],
             haiyu_native_canvas=(
                 "auto" if order["route"] != delivery["routes"][0] else None
             ),
@@ -136,18 +139,18 @@ async def deliver_page(
                 checkpoint({"delivery": delivery})
                 continue
         similarity = audit.get("similarity")
+        failed_checks = sorted(set(audit.get("failed_checks", ())) | (
+            {"canvas"} if format_deviation else set()
+        ))
         quality = (
-            "major" if format_deviation
+            "major" if format_deviation or fidelity_needs_redraw(failed_checks)
             else "accepted" if audit.get("accepted") is True
-            else "major" if type(similarity) is int
             else "unverified"
         )
         order.update(
             state="completed", candidate=candidate, quality=quality,
             similarity=similarity if type(similarity) is int else 0,
-            failed_checks=sorted(set(audit.get("failed_checks", ())) | (
-                {"canvas"} if format_deviation else set()
-            )),
+            failed_checks=failed_checks,
             can_rotate=result.error_code != "IMAGE_CONTENT_REJECTED",
             error_code=result.error_code,
             provider_request_id=(
@@ -176,17 +179,11 @@ async def deliver_page(
         if late_lookup:
             break
 
-    candidates = [order for order in orders if order["candidate"]]
-    grades = {"accepted": 2, "major": 1, "unverified": 0}
-    best = max(
-        candidates, key=lambda order: (
-            grades[order["quality"]], order["similarity"], -len(order["failed_checks"]),
-        ), default=None,
-    )
+    best = next((order for order in reversed(orders) if order["candidate"]), None)
     status = (
         "original_fallback" if best is None
-        else "delivered" if best["quality"] == "accepted"
-        else "fidelity_warning"
+        else "fidelity_warning" if "canvas" in best["failed_checks"]
+        else "delivered"
     )
     asset = best["candidate"] if best else await save(fallback)
     selected = {

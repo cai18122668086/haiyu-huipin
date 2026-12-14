@@ -557,6 +557,11 @@ class XingheSingleImageProvider:
                 f"Reference visual analysis failed ({type(exc).__name__}).",
             )
 
+        item_configuration = request.configuration.get("item", request.configuration)
+        suite_redraw = (
+            envelope.operation == "amazon_visual_suite"
+            and bool(item_configuration.get("qa_redraw"))
+        )
         image_request = ImageEditRequest(
             workspace_id=request.workspace_id,
             job_id=request.job_id,
@@ -574,6 +579,8 @@ class XingheSingleImageProvider:
             ),
             output_format=("png" if (direct_prompt or creative_analysis) else "jpeg"),
             preserve_provider_artifact=True,
+            single_dispatch=suite_redraw,
+            skip_fidelity_review=suite_redraw,
         )
         prompt_sha256 = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
         started_at = asyncio.get_running_loop().time()

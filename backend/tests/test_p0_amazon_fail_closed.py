@@ -640,7 +640,7 @@ def test_amazon_transient_failure_retries_in_place_without_second_planner_call(
     assert completed["failed_item_count"] == 0
 
 
-def test_amazon_review_protocol_failure_requires_manual_review(
+def test_amazon_review_protocol_failure_delivers_the_generated_suite(
     client: TestClient,
 ) -> None:
     gateway = _install_counting_runner(
@@ -660,8 +660,8 @@ def test_amazon_review_protocol_failure_requires_manual_review(
 
     completed = client.get(f"/api/v1/workspaces/{WORKSPACE_ID}/jobs/{job['id']}").json()
 
-    assert completed["status"] == JobStatus.AWAITING_FINAL_REVIEW.value
-    assert completed["stage"] == "awaiting_suite_review"
+    assert completed["status"] == JobStatus.COMPLETED.value
+    assert completed["stage"] == "completed"
     assert completed["succeeded_item_count"] == AMAZON_EXPECTED_ITEM_COUNT
     assert completed["failed_item_count"] == 0
     assert len(gateway.image_calls) == AMAZON_EXPECTED_ITEM_COUNT
@@ -687,7 +687,7 @@ def test_amazon_review_protocol_failure_requires_manual_review(
     )
 
 
-def test_amazon_quality_failure_redraws_failed_item_and_blocks_after_two_rounds(
+def test_amazon_quality_failure_redraws_once_and_delivers_without_reviewing_again(
     client: TestClient,
 ) -> None:
     gateway = _install_counting_runner(
@@ -707,10 +707,10 @@ def test_amazon_quality_failure_redraws_failed_item_and_blocks_after_two_rounds(
 
     completed = client.get(f"/api/v1/workspaces/{WORKSPACE_ID}/jobs/{job['id']}").json()
 
-    assert completed["status"] == JobStatus.PARTIAL.value
-    assert completed["succeeded_item_count"] == AMAZON_EXPECTED_ITEM_COUNT - 1
-    assert completed["failed_item_count"] == 1
-    assert len(gateway.amazon_review_calls) == 2
+    assert completed["status"] == JobStatus.COMPLETED.value
+    assert completed["succeeded_item_count"] == AMAZON_EXPECTED_ITEM_COUNT
+    assert completed["failed_item_count"] == 0
+    assert len(gateway.amazon_review_calls) == 1
     assert len(gateway.image_calls) == AMAZON_EXPECTED_ITEM_COUNT + 1
     assert all(
         sum(call.group_key == item_key for call in gateway.image_calls)
@@ -719,7 +719,13 @@ def test_amazon_quality_failure_redraws_failed_item_and_blocks_after_two_rounds(
     )
     assert next(
         item for item in completed["items"] if item["item_key"] == "SECONDARY-01"
-    )["error_code"] == "AMAZON_QA_QUALITY_FAILED"
+    )["error_code"] is None
+    assert gateway.image_calls[-1].skip_fidelity_review
+    quality = completed["plan"]["payload"]["business_quality"]
+    assert quality["delivery_status"] == "ready"
+    assert len([asset for asset in completed["assets"] if asset["is_deliverable"]]) == (
+        AMAZON_EXPECTED_ITEM_COUNT
+    )
 
 
 def test_amazon_quality_review_accepts_duplicate_outputs_without_redraw(

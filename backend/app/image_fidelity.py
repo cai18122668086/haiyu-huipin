@@ -1,9 +1,4 @@
-"""Source-grounded selection and fail-closed acceptance for real image edits.
-
-This layer never retries generation. Unknown outcomes retain the original
-reconciliation path. A rejected returned candidate is retained as a private,
-non-deliverable asset, with image and review costs both accounted for.
-"""
+"""Source-grounded preparation, visual review and bounded image correction."""
 
 from __future__ import annotations
 
@@ -21,7 +16,7 @@ from dataclasses import replace
 from functools import partial
 from io import BytesIO
 from itertools import accumulate
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from jsonschema import Draft202012Validator, ValidationError
 from PIL import Image, ImageOps
@@ -43,8 +38,12 @@ from .provider_diagnostics import (
     PRINT_UNREADABLE,
     SOURCE_UPLOAD_MESSAGES,
     SUBJECT_UNCLEAR,
+    fidelity_needs_redraw,
 )
 from .services import canonical_hash
+
+if TYPE_CHECKING:
+    from .xinghe_agent import ImageCallResult, ImageEditRequest
 
 VERSION = "image-fidelity-v1"
 
@@ -94,8 +93,7 @@ REPLICA_DELIVERY_REVIEW_POLICY = (
     "unreadable in the original are acceptable. Insufficient source visibility "
     "alone is not evidence of a material change. Score likeness to the product "
     "original and completion of the approved page from 0 to 100; prioritize "
-    "product identity and parts over decorative layout. The score will be used "
-    "to select the closest of two independently generated candidates."
+    "product identity and parts over decorative layout."
 )
 REPLICA_CLAIMS_REVIEW_POLICY = (
     "Read every seller-facing headline, badge, icon caption and footer in the "
@@ -944,6 +942,8 @@ class FidelityGateway:
             result = replace(
                 result, artifact=replace(artifact, width=width, height=height)
             )
+        if request.skip_fidelity_review:
+            return result
         return await self._review(
             request, context, request.sources, None, [], result,
             model_reads_source_print=True,
@@ -1833,7 +1833,104 @@ class FidelityGateway:
             self._mattes[key] = (layers, deepcopy(mask_audits))
             return layers, mask_audits
 
-    async def edit(self, request: Any) -> Any:
+    async def edit(self, request: ImageEditRequest) -> ImageCallResult:
+        result = await self._edit(request)
+        metrics = (result.raw_usage or {}).get("metrics", {})
+        audit = metrics.get("image_fidelity", {})
+        needs_redraw = result.artifact is not None and fidelity_needs_redraw(
+            audit.get("failed_checks", ())
+        )
+        if (
+            self.sessions is None
+            or self._native_pair
+            or request.skip_fidelity_review
+            or metrics.get("rendering", {}).get("kind") == "source_original_recolor"
+            or not (needs_redraw or request.reconcile_only)
+        ):
+            return result
+
+        from .replica_fast_delivery import CORRECTION
+
+        bound = self._bound_parent(self._parent_key or request.idempotency_key)
+        redraw = replace(
+            request,
+            idempotency_key=f"{request.idempotency_key}:fidelity-redraw-v1",
+            prompt=request.prompt + CORRECTION,
+            single_dispatch=True,
+            skip_fidelity_review=True,
+        )
+        try:
+            context = self._context(request)
+            # The refined Amazon suite already owns the one redraw per image.
+            if (
+                context["job_type"] == "amazon_visual_suite"
+                and context["settings"].get("amazon_speed") != "fast"
+            ):
+                return result
+            prior = bound._frozen(redraw)
+            if prior is None and (request.reconcile_only or not needs_redraw):
+                return result
+            second = await bound._edit(
+                replace(redraw, reconcile_only=prior is not None)
+            )
+        except Exception as exc:
+            logger.warning(
+                "image_fidelity_redraw_unavailable job_id=%s item_id=%s reason=%s",
+                request.job_id, request.job_item_id, type(exc).__name__,
+            )
+            return result
+        if second.artifact is not None and second.outcome == ProviderOutcome.SUCCEEDED:
+            return self._combine_image_costs(second, result)
+        return self._combine_image_costs(result, second)
+
+    @staticmethod
+    def _combine_image_costs(
+        selected: ImageCallResult, other: ImageCallResult
+    ) -> ImageCallResult:
+        def total(left: Any, right: Any) -> int | None:
+            return left + right if type(left) is int and type(right) is int else None
+
+        rows = [r.raw_usage or {} for r in (selected, other)]
+        metrics = rows[0].get("metrics", {})
+        audits = [row.get("metrics", {}).get("image_fidelity", {}) for row in rows]
+        audit = {**audits[0], "costs_aggregated": True}
+        for key in ("image_requests", "planning_requests"):
+            audit[key] = sum(a.get(key, 0) for a in audits)
+        reported = all(
+            r.normalized_usage.get("reported") is True for r in (selected, other)
+        )
+        normalized = {
+            key: total(
+                selected.normalized_usage.get(key), other.normalized_usage.get(key)
+            )
+            for key in (
+                "input_tokens", "output_tokens", "cached_tokens", "total_tokens"
+            )
+        }
+        usage = {
+            **rows[0],
+            **normalized,
+            "_provider_usage_reported": reported,
+            "network_requests": sum(row.get("network_requests", 0) for row in rows),
+            "fidelity_planning_requests": audit["planning_requests"],
+            "metrics": {**metrics, "image_fidelity": audit},
+        }
+        return replace(
+            selected,
+            normalized_usage={**normalized, "reported": reported},
+            raw_usage=usage,
+            actual_cost_micros=total(
+                selected.actual_cost_micros, other.actual_cost_micros
+            ),
+            estimated_cost_micros=total(
+                selected.estimated_cost_micros, other.estimated_cost_micros
+            ),
+            api_latency_seconds=(
+                selected.api_latency_seconds + other.api_latency_seconds
+            ),
+        )
+
+    async def _edit(self, request: ImageEditRequest) -> ImageCallResult:
         from .xinghe_agent import ImageCallResult, SourceImage
 
         original_request = request
@@ -3185,6 +3282,8 @@ class FidelityGateway:
                     error_code="IMAGE_FIDELITY_COMPOSITION_FAILED",
                     error_message="原图保真合成未完成，未交付；原生图回执已保留。",
                 )
+        if original_request.skip_fidelity_review:
+            return self._account(result, plans)
         review_sources = edited_sources
         review_request = (
             replace(request, prompt=frozen["prompt"])
@@ -3209,22 +3308,7 @@ class FidelityGateway:
                     request.job_item_id,
                     type(exc).__name__,
                 )
-                try:
-                    await self._retain(request, result.artifact)
-                except Exception as retention_error:
-                    logger.warning(
-                        "image_fidelity_retention_failed job_id=%s reason=%s",
-                        request.job_id,
-                        type(retention_error).__name__,
-                    )
-                return replace(
-                    self._account(result, plans),
-                    outcome=ProviderOutcome.FAILED,
-                    artifact=None,
-                    retryable=False,
-                    error_code="IMAGE_FIDELITY_EVIDENCE_FAILED",
-                    error_message="原图对照证据未能完整确认，未交付。",
-                )
+                return self._account(result, plans)
         return await self._review(
             review_request,
             context,
@@ -3548,12 +3632,14 @@ class FidelityGateway:
         visual_print = self._model_reads_source_print(context)
         plans: list[Any] = []
         preparation = None
-        # A legacy supplier cache is not an exemption from source selection or
-        # literal printing acceptance. This path cannot call edit, freeze a new
-        # generation request, reconstruct a matte, or purchase a replacement.
+        # A cached artifact can only be reviewed with the original source bytes.
+        if any(hashlib.sha256(s.payload).hexdigest() != s.sha256 for s in sources):
+            return ProviderResult(
+                outcome=ProviderOutcome.FAILED,
+                error_code=PREPARATION_FAILED,
+                error_message=PREPARATION_FAILED_MESSAGE,
+            )
         try:
-            if any(hashlib.sha256(s.payload).hexdigest() != s.sha256 for s in sources):
-                raise ValueError("Cached review source hash changed")
             if visual_print:
                 _, ids, selection, scope = self._selection_parameters(
                     image_request, context
@@ -3652,49 +3738,24 @@ class FidelityGateway:
                 request.job_id,
                 type(exc).__name__,
             )
-            failed = self._account(
-                ImageCallResult(
-                    ProviderOutcome.FAILED,
-                    None,
-                    {"network_requests": 0},
-                    {"reported": True},
-                    0.0,
-                    0,
-                    estimated_cost_micros=0,
-                ),
-                plans,
-            )
-            return ProviderResult(
-                outcome=ProviderOutcome.FAILED,
-                error_code=PREPARATION_FAILED,
-                error_message="保留原图的来源与印刷尚未通过验收，未发起替代生图。",
-                retryable=False,
-                usage_reported=failed.normalized_usage["reported"],
-                raw_usage=failed.raw_usage,
-                actual_cost_micros=failed.actual_cost_micros,
-                estimated_cost_micros=failed.estimated_cost_micros,
-                provider_name=self.provider_name,
-                model_name=self.image_model,
-                pricing_version=self.pricing_version,
-            )
-        result = await self._review(
-            image_request,
-            context,
-            sources,
-            preparation,
-            plans,
-            ImageCallResult(
-                ProviderOutcome.SUCCEEDED,
-                None,
-                {"network_requests": 0},
-                {"reported": True},
-                0.0,
-                0,
-                estimated_cost_micros=0,
-                artifact=artifact,
-            ),
-            model_reads_source_print=visual_print,
+            preparation = None
+        cached = ImageCallResult(
+            ProviderOutcome.SUCCEEDED,
+            None,
+            {"network_requests": 0},
+            {"reported": True},
+            0.0,
+            0,
+            estimated_cost_micros=0,
+            artifact=artifact,
         )
+        if preparation is None:
+            result = self._account(cached, plans)
+        else:
+            result = await self._review(
+                image_request, context, sources, preparation, plans, cached,
+                model_reads_source_print=visual_print,
+            )
         return ProviderResult(
             outcome=result.outcome,
             artifact=result.artifact,
@@ -3815,8 +3876,10 @@ class FidelityGateway:
                 "rest of the object; hero/full-product views still require "
                 "complete objects. All visible source details must match. "
                 "For change_model, short sleeves must remain short sleeves, "
-                "never the reference's tank top. Do not declare pass if source "
-                "printing changed or uncertainty/defects remain. "
+                "never the reference's tank top. Set a check to false only for "
+                "a clearly visible, material departure from product identity or "
+                "the requested result. Record uncertainty separately. Lighting, "
+                "minor contours and formerly unreadable marks are not failures. "
                 "observable_defects lists only violations of the request, "
                 "not authorized changes. unresolved lists only uncertainty "
                 "that prevents deciding compliance with the actual requested "
@@ -4052,7 +4115,22 @@ class FidelityGateway:
                     }
                 if not matched and not print_receipt:
                     accepted = False
-                    failed.append("physical_text_readback")
+                    runs = (
+                        readback.payload.get("text_runs")
+                        if isinstance(readback.payload, dict) else None
+                    )
+                    if (
+                        readback.error_code
+                        or not isinstance(runs, list)
+                        or not runs
+                        or any(
+                            not isinstance(run, str) or "UNREADABLE" in run.upper()
+                            for run in runs
+                        )
+                    ):
+                        failed.append("physical_text_readback_unavailable")
+                    else:
+                        failed.append("physical_text_readback")
             except Exception as exc:
                 accepted = False
                 failed.append("physical_text_readback_unavailable")
@@ -4099,44 +4177,12 @@ class FidelityGateway:
                 "changed_pixels": recolor_proof["changed_pixels"],
                 "outside_mask_changed_pixels": 0,
             }
-        if not accepted and not replica_delivery:
-            try:
-                asset_id = await self._retain(request, candidate)
-            except Exception as exc:
-                logger.warning(
-                    "image_fidelity_retention_failed job_id=%s item_id=%s reason=%s",
-                    request.job_id,
-                    request.job_item_id,
-                    type(exc).__name__,
-                )
-                return replace(
-                    result,
-                    outcome=ProviderOutcome.FAILED,
-                    artifact=None,
-                    error_code="IMAGE_FIDELITY_AUDIT_FAILED",
-                    error_message="保真审核或候选留存未完成，未交付。",
-                    retryable=False,
-                    raw_usage=raw,
-                )
-            raw["metrics"]["image_fidelity"]["retained_asset_id"] = asset_id
-            logger.warning(
-                "image_fidelity_rejected job_id=%s item_id=%s failed_checks=%s",
+        if not accepted:
+            logger.info(
+                "image_fidelity_findings job_id=%s item_id=%s failed_checks=%s",
                 request.job_id,
                 request.job_item_id,
                 failed,
-            )
-            return replace(
-                result,
-                outcome=ProviderOutcome.FAILED,
-                artifact=None,
-                error_code="IMAGE_FIDELITY_REJECTED",
-                error_message=(
-                    "生成图包含缺少原图或用户事实依据的商品卖点，候选图已保留。"
-                    if "unsupported_product_claims" in failed
-                    else "生成图未通过商品图案、文字或服装保真验收，候选原图已保留。"
-                ),
-                retryable=False,
-                raw_usage=raw,
             )
         return replace(result, raw_usage=raw)
 

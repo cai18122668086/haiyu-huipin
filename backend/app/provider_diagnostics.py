@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 CONTENT_REJECTION_CODE = "IMAGE_CONTENT_REJECTED"
@@ -41,6 +41,17 @@ _FIDELITY_PREPARATION_STAGES = frozenset({
     "source_binding", "source_selection", "source_matte", "source_readback",
     "source_recolor", "background_layout", "freeze_receipt",
 })
+
+
+def fidelity_needs_redraw(failed_checks: Iterable[str]) -> bool:
+    return any(
+        check not in {
+            "review_unavailable",
+            "unresolved_evidence",
+            "physical_text_readback_unavailable",
+        }
+        for check in failed_checks
+    )
 
 
 def preparation_message(stage: object) -> str:

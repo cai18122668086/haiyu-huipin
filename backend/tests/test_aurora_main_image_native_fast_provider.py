@@ -126,7 +126,7 @@ def test_source_fallback_keeps_rotated_original_bytes_and_display_dimensions():
     ("outcome", "expected_routes", "status"),
     [
         (ProviderOutcome.FAILED, ["primary", "image-backup-1"], "original_fallback"),
-        (ProviderOutcome.SUCCEEDED, ["primary", "primary"], "fidelity_warning"),
+        (ProviderOutcome.SUCCEEDED, ["primary", "primary"], "delivered"),
     ],
 )
 def test_native_main_complete_delivery(
@@ -154,6 +154,9 @@ def test_native_main_complete_delivery(
     result = asyncio.run(provider.execute(request))
     assert result.outcome == ProviderOutcome.SUCCEEDED
     assert result.raw_usage["metrics"]["delivery_status"] == status
+    assert [call.skip_fidelity_review for call in wrapped.requests] == [
+        False, status == "delivered",
+    ]
     assert [call.replica_image_route for call in wrapped.requests] == expected_routes
     assert len({call.idempotency_key for call in wrapped.requests}) == 2
     assert all(len(call.backup_prompt) <= 3800 for call in wrapped.requests)
