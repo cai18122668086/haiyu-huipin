@@ -270,7 +270,7 @@ test("Amazon automatically generates after planning and retains historical confi
   assert.match(jobApi, /if \(status && isActiveJob\(status\)\) return 1_500;/);
 });
 
-test("Amazon distinguishes technical completion from business quality review", async () => {
+test("Amazon finished suites show results without an audit banner", async () => {
   const workspace = await utf8("components/commerce-skill-workspace.tsx");
   assert.match(workspace, /readAmazonBusinessQuality/);
   assert.match(workspace, /技术交付完成，业务质量等待人工审核/);
@@ -282,10 +282,9 @@ test("Amazon distinguishes technical completion from business quality review", a
     workspace,
     /Object\.prototype\.hasOwnProperty\.call\(AMAZON_BUSINESS_QUALITY_COPY, status\)/,
   );
-  assert.match(workspace, /jobStatus === "completed"/);
   assert.match(
     workspace,
-    /jobStatus === "partial" &&[\s\S]*qualityStatus === "failed" \|\| qualityStatus === "review_infrastructure_failed"/,
+    /return jobStatus === "partial" && qualityStatus === "failed";/,
   );
   assert.match(workspace, /图片已生成，但自动视觉审核基础设施失败/);
   assert.match(workspace, /本次自动审核不可用，不代表图片质量未通过/);
