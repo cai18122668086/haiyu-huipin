@@ -702,26 +702,10 @@ class ExecutionCoordinator:
                         return JobStatus.PROCESSING
                     review = await self.amazon_suite_reviewer.review(job_id)
                     action = getattr(review, "action", None)
-                    enforce_delivery = True
                     if action == "retry_items":
-                        # The quality service has fenced old deliverables and
-                        # returned only failed items to PENDING.  Claim those
-                        # items through the normal idempotent execution path.
                         continue
-                    if action == "failed" and enforce_delivery:
-                        # A reviewer transport/protocol failure is a manual
-                        # review handoff, not a visual-quality rejection. The
-                        # generated files remain deliverable after explicit
-                        # user approval; only a completed visual failure is
-                        # fenced into partial/blocked.
-                        if self._amazon_review_needs_manual_review(job_id):
-                            return self._mark_amazon_review_pending(job_id)
-                        return self._mark_amazon_quality_blocked(job_id)
-                    if (
-                        enforce_delivery
-                        and action in {"in_progress", "incomplete", "not_applicable"}
-                    ):
-                        return self._mark_amazon_review_pending(job_id)
+                    if action == "in_progress":
+                        return JobStatus.PROCESSING
                 retry_delay = (
                     self._seconds_until_aurora_retry(job_id)
                     if is_v20_aurora
@@ -919,22 +903,6 @@ class ExecutionCoordinator:
                     session.commit()
         return result
 
-    def _amazon_review_needs_manual_review(self, job_id: str) -> bool:
-        with self.session_factory() as session:
-            plan = session.scalar(
-                select(JobPlanRecord)
-                .where(JobPlanRecord.job_id == job_id)
-                .order_by(JobPlanRecord.revision.desc())
-                .limit(1)
-            )
-            if plan is None or not isinstance(plan.payload, Mapping):
-                return False
-            quality = plan.payload.get("business_quality")
-            return bool(
-                isinstance(quality, Mapping)
-                and quality.get("status") == "review_infrastructure_failed"
-            )
-
     def _amazon_generation_outstanding(self, job_id: str) -> bool:
         with self.session_factory() as session:
             outstanding = session.scalar(
@@ -953,31 +921,6 @@ class ExecutionCoordinator:
                 )
             )
         return int(outstanding or 0) > 0
-
-    def _mark_amazon_review_pending(self, job_id: str) -> JobStatus | None:
-        with self.session_factory() as session:
-            job = session.get(JobRecord, job_id, with_for_update=True)
-            if job is None:
-                return None
-            if JobStatus(job.status) in TERMINAL_JOB_STATUSES:
-                return JobStatus(job.status)
-            if session.scalar(
-                select(JobItemRecord.id).where(
-                    JobItemRecord.job_id == job.id,
-                    JobItemRecord.status.in_(
-                        ("pending", "queued", "running", "retry_wait")
-                    ),
-                ).limit(1)
-            ) is not None:
-                return JobStatus.PROCESSING
-            transition_job(
-                job,
-                JobStatus.AWAITING_FINAL_REVIEW,
-                stage="awaiting_suite_review",
-                progress=min(99, job.progress),
-            )
-            session.commit()
-            return JobStatus.AWAITING_FINAL_REVIEW
 
     def _skip_parallel_pages_after_style_failure(self, job_id: str) -> None:
         """Retained as a compatibility hook; parallel pages are never gated.
@@ -2567,6 +2510,7 @@ class ExecutionCoordinator:
                     or pair_retry
                     or (
                         job.type == JobType.AMAZON_VISUAL_SUITE.value
+                        and not item.configuration.get("qa_redraw")
                         and attempt.attempt_no <= self.max_amazon_retries
                     )
                     or (

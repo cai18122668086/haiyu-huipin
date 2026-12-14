@@ -62,6 +62,7 @@ from .xinghe_agent import (
 
 AmazonSuiteReviewAction = Literal[
     "passed",
+    "delivered",
     "retry_items",
     "retry_review",
     "in_progress",
@@ -155,7 +156,7 @@ class _ReviewClaim:
 
 
 class AmazonSuiteQualityService:
-    """Persist a fenced whole-suite QA report without mutating delivery state."""
+    """Report whole-suite QA and schedule a single targeted redraw."""
 
     def __init__(
         self,
@@ -196,6 +197,8 @@ class AmazonSuiteQualityService:
             if job is not None and selected(job.configuration):
                 return AmazonSuiteReviewOutcome("not_applicable")
         try:
+            if self.enforce_delivery and (finished := self._finish_redraw(job_id)):
+                return finished
             snapshot = self._snapshot(job_id)
         except Exception as exc:
             self._record_snapshot_failure(job_id, exc)
@@ -353,6 +356,84 @@ class AmazonSuiteQualityService:
             attempt_id=attempt_id,
             lease_token=lease_token,
         )
+
+    def _finish_redraw(self, job_id: str) -> AmazonSuiteReviewOutcome | None:
+        with self.session_factory() as session:
+            job = session.get(JobRecord, job_id, with_for_update=True)
+            if job is None or not _review_job_accepts_results(job):
+                return None
+            plan = session.scalar(
+                select(JobPlanRecord)
+                .where(JobPlanRecord.job_id == job.id)
+                .order_by(JobPlanRecord.revision.desc())
+                .limit(1)
+                .with_for_update()
+            )
+            if plan is None:
+                return None
+            quality = plan.payload.get("business_quality") or {}
+            if quality.get("status") == "redraw_delivered":
+                return AmazonSuiteReviewOutcome("delivered", quality["review_round"])
+            if quality.get("status") != "redraw_pending":
+                return None
+            items = session.scalars(
+                select(JobItemRecord)
+                .where(JobItemRecord.job_id == job.id)
+                .with_for_update()
+            ).all()
+            if any(
+                item.status in {"pending", "queued", "running", "retry_wait"}
+                for item in items
+            ):
+                return AmazonSuiteReviewOutcome("in_progress", quality["review_round"])
+
+            outputs = session.execute(
+                select(JobAssetRecord, AssetRecord)
+                .join(AssetRecord, AssetRecord.id == JobAssetRecord.asset_id)
+                .where(
+                    JobAssetRecord.job_id == job.id,
+                    JobAssetRecord.direction == JobAssetDirection.OUTPUT.value,
+                    AssetRecord.workspace_id == job.workspace_id,
+                    AssetRecord.lifecycle_status == AssetLifecycleStatus.READY.value,
+                    AssetRecord.deleted_at.is_(None),
+                )
+                .with_for_update()
+            ).all()
+            saved = {
+                (link.job_item_id, link.asset_id): link for link, _ in outputs
+            }
+            for item in items:
+                redraw = item.configuration.get("qa_redraw", {})
+                link = saved.get((item.id, redraw.get("previous_asset_id")))
+                restored = False
+                if item.status == JobItemStatus.FAILED.value and link is not None:
+                    restored = True
+                    link.is_deliverable = True
+                    item.status = JobItemStatus.REUSED.value
+                    item.stage = "completed"
+                if restored or (
+                    item.status == JobItemStatus.SUCCEEDED.value
+                    and item.error_code == "AMAZON_QA_REDRAW"
+                ):
+                    item.error_code = item.error_message = None
+                    item.error_details = {}
+                    item.state_version += 1
+
+            completed = all(item.status in {"succeeded", "reused"} for item in items)
+            plan.payload = {
+                **plan.payload,
+                "business_quality": {
+                    **quality,
+                    "status": "redraw_delivered",
+                    "technical_delivery_status": (
+                        "completed" if completed else "incomplete"
+                    ),
+                    "delivery_status": "ready",
+                },
+            }
+            plan.payload_hash = canonical_hash(plan.payload)
+            session.commit()
+            return AmazonSuiteReviewOutcome("delivered", quality["review_round"])
 
     async def _review_with_recovery(
         self,
@@ -948,8 +1029,8 @@ class AmazonSuiteQualityService:
             if self.enforce_delivery:
                 quality.update(
                     {
-                        "manual_review_required": True,
-                        "delivery_status": "manual_review_required",
+                        "manual_review_required": False,
+                        "delivery_status": "ready",
                         "max_suite_review_rounds": self.max_review_rounds,
                     }
                 )
@@ -1079,14 +1160,15 @@ class AmazonSuiteQualityService:
                 payload["business_quality"].update(
                     {
                         "automatic_redraw_enabled": True,
-                        "manual_review_required": not passed,
+                        "manual_review_required": False,
                         "max_suite_review_rounds": self.max_review_rounds,
-                        "delivery_status": "ready" if passed else "blocked",
+                        "delivery_status": "ready",
                     }
                 )
             if (
                 self.enforce_delivery
                 and not passed
+                and failed
                 and review_round < self.max_review_rounds
             ):
                 self._schedule_redraw_locked(
@@ -1118,38 +1200,6 @@ class AmazonSuiteQualityService:
                 job.state_version += 1
                 session.commit()
                 return AmazonSuiteReviewOutcome("retry_items", review_round, failed)
-            if self.enforce_delivery and not passed:
-                # A final visual rejection must have failed JobItems so the
-                # durable partial-state constraint and retry scope can express
-                # the blocked rows.  Fence their prior files before the job is
-                # transitioned out of a completed delivery state.
-                failed_set = set(failed) or set(AMAZON_ITEM_KEYS)
-                items = session.scalars(
-                    select(JobItemRecord)
-                    .where(JobItemRecord.job_id == snapshot.job_id)
-                    .with_for_update()
-                ).all()
-                for item in items:
-                    if item.item_key not in failed_set:
-                        continue
-                    item.status = JobItemStatus.FAILED.value
-                    item.stage = "qa_failed"
-                    item.finished_at = utc_now()
-                    item.error_code = "AMAZON_QA_QUALITY_FAILED"
-                    item.error_message = review.retry_guidance or review.summary
-                    item.error_details = {
-                        "qa_review_round": review_round,
-                        "qa_failed_item": True,
-                        "reason_codes": list(review.reason_codes),
-                        "retry_guidance": review.retry_guidance,
-                    }
-                    item.state_version += 1
-                    session.query(JobAssetRecord).filter(
-                        JobAssetRecord.job_id == snapshot.job_id,
-                        JobAssetRecord.job_item_id == item.id,
-                        JobAssetRecord.direction == JobAssetDirection.OUTPUT.value,
-                        JobAssetRecord.is_deliverable.is_(True),
-                    ).update({"is_deliverable": False}, synchronize_session=False)
             _enable_review(
                 payload,
                 max_review_rounds=self.max_review_rounds,
@@ -1160,7 +1210,9 @@ class AmazonSuiteQualityService:
             job.state_version += 1
             session.commit()
         return AmazonSuiteReviewOutcome(
-            "passed" if passed else "failed", review_round, failed
+            "passed" if passed else "delivered" if self.enforce_delivery else "failed",
+            review_round,
+            failed,
         )
 
     def _schedule_redraw_locked(
@@ -1175,6 +1227,17 @@ class AmazonSuiteQualityService:
         """Fence old outputs and make only failed items claimable again."""
 
         failed_set = set(failed)
+        previous_asset_ids = {
+            item_id: asset_id
+            for item_id, asset_id in session.execute(
+                select(JobAssetRecord.job_item_id, JobAssetRecord.asset_id)
+                .where(
+                    JobAssetRecord.job_id == snapshot.job_id,
+                    JobAssetRecord.direction == JobAssetDirection.OUTPUT.value,
+                    JobAssetRecord.is_deliverable.is_(True),
+                )
+            )
+        }
         items = session.scalars(
             select(JobItemRecord)
             .where(JobItemRecord.job_id == snapshot.job_id)
@@ -1202,6 +1265,7 @@ class AmazonSuiteQualityService:
                 **current_configuration,
                 "qa_redraw": {
                     "review_round": next_review_round,
+                    "previous_asset_id": previous_asset_ids.get(item.id),
                     "reason_codes": list(review.reason_codes),
                     "retry_guidance": review.retry_guidance,
                     "summary": review.summary,
@@ -1323,8 +1387,8 @@ class AmazonSuiteQualityService:
             if self.enforce_delivery:
                 payload["business_quality"].update(
                     {
-                        "manual_review_required": True,
-                        "delivery_status": "manual_review_required",
+                        "manual_review_required": False,
+                        "delivery_status": "ready",
                         "automatic_redraw_enabled": False,
                         "max_suite_review_rounds": self.max_review_rounds,
                     }

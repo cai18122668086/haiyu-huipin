@@ -654,6 +654,7 @@ class ImageEditRequest:
     replica_image_route: str | None = None
     replica_delivery_review: bool = False
     backup_prompt: str | None = None
+    skip_fidelity_review: bool = False
 
 
 @dataclass(frozen=True)
@@ -10718,7 +10719,10 @@ def _amazon_visual_review_prompt(
         "and target composition. For suite scope, judge the full-set requirements, "
         "especially cross-image product consistency, layout diversity, independent "
         "desktop/mobile composition, readable marketplace copy, and unsupported "
-        "claims. Candidate image labels identify display artifacts only. In suite "
+        "claims. List only materially wrong pages, supported by concrete visible "
+        "evidence. Minor visual variation and uncertain details alone do not "
+        "justify redrawing a page. Candidate image labels identify display "
+        "artifacts only. In suite "
         "scope, the contact sheet is only a display carrier and its item_key or "
         "filename is never a failed item identifier. Return exactly one JSON object "
         "with: visual_success (boolean), summary (short string), reason_codes "

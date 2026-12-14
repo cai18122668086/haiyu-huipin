@@ -240,7 +240,7 @@ def test_all_true_visual_review_cannot_override_candidate_only_ocr():
 
     gateway = BlindReaderGateway()
     result = asyncio.run(ScopedFidelity(gateway, None, None).edit(request(gateway)))
-    assert result.error_code == "IMAGE_FIDELITY_REJECTED"
+    assert result.outcome == ProviderOutcome.SUCCEEDED and result.error_code is None
     assert result.raw_usage["metrics"]["image_fidelity"]["failed_checks"] == [
         "physical_text_readback"
     ]
@@ -414,7 +414,7 @@ def test_preparation_contract_correction_is_bounded_before_image_dispatch(
     )
     assert len(gateway.edits) == int(corrected)
     assert result.error_code == (
-        "IMAGE_FIDELITY_REJECTED" if corrected else "IMAGE_FIDELITY_PREPARATION_FAILED"
+        None if corrected else "IMAGE_FIDELITY_PREPARATION_FAILED"
     )
     assert result.actual_cost_micros == (
         2 * len(gateway.plans) + (10 if corrected else 0)
@@ -575,7 +575,7 @@ def test_original_photo_reaches_model_before_visual_print_review(
     assert len(gateway.edits) == 1 and gateway.edits[0].sources == original.sources
     assert "GUESSED" not in gateway.edits[0].prompt
     assert guard.frozen["model_reads_source_print"] is True
-    assert result.error_code == (None if print_matches else "IMAGE_FIDELITY_REJECTED")
+    assert result.error_code is None and result.artifact == gateway.artifact
     fidelity = result.raw_usage["metrics"]["image_fidelity"]
     assert fidelity["source_print_review"] == "visual"
 
@@ -652,7 +652,7 @@ def test_bound_main_image_reviews_only_one_page_and_its_source():
     assert [source.asset_id for source in planner_request.sources] == [
         "product", "derived-source-evidence", "candidate"
     ]
-    assert result.error_code == "IMAGE_FIDELITY_REJECTED"
+    assert result.outcome == ProviderOutcome.SUCCEEDED and result.error_code is None
 
 
 @pytest.mark.parametrize(
@@ -754,15 +754,19 @@ def test_unknown_source_planning_is_not_repeated_by_another_suite_item():
 
 
 @pytest.mark.parametrize("malformed,review_calls", [(False, 1), (True, 2)])
-def test_rejected_or_malformed_review_never_regenerates(malformed, review_calls):
+def test_material_or_malformed_review_keeps_the_generated_image(
+    malformed, review_calls,
+):
     gateway = Gateway(malformed=malformed)
     audited = ScopedFidelity(gateway, None, None)
     result = asyncio.run(audited.edit(request(gateway)))
-    assert result.error_code == "IMAGE_FIDELITY_REJECTED"
-    assert result.artifact is None and result.retryable is False
+    assert result.outcome == ProviderOutcome.SUCCEEDED and result.error_code is None
+    assert result.artifact == gateway.artifact and result.retryable is False
     assert len(gateway.edits) == 1
     assert len(gateway.plans) == 2 + review_calls
-    assert audited.retained.sha256 == gateway.artifact.sha256
+    audit = result.raw_usage["metrics"]["image_fidelity"]
+    assert audit["accepted"] is False
+    assert ("review_unavailable" in audit["failed_checks"]) is malformed
     assert result.actual_cost_micros == 10 + 2 * (2 + review_calls)
     assert len({p.idempotency_key for p in gateway.plans}) == len(gateway.plans)
     assert gateway.edits[0].sources == request(gateway).sources
@@ -815,7 +819,7 @@ def test_cached_original_review_never_generates_a_replacement():
             artifact=gateway.artifact,
         )
     )
-    assert result.error_code == "IMAGE_FIDELITY_REJECTED"
+    assert result.outcome == ProviderOutcome.SUCCEEDED and result.error_code is None
     assert gateway.edits == [] and len(gateway.plans) == 3
     assert result.actual_cost_micros == 6
     assert result.raw_usage["network_requests"] == 3
@@ -847,7 +851,7 @@ def test_cached_all_true_review_cannot_bypass_physical_text_readback():
             artifact=gateway.artifact,
         )
     )
-    assert result.error_code == "IMAGE_FIDELITY_REJECTED"
+    assert result.outcome == ProviderOutcome.SUCCEEDED and result.error_code is None
     assert gateway.edits == []
     assert result.raw_usage["metrics"]["image_fidelity"]["failed_checks"] == [
         "physical_text_readback"
@@ -938,7 +942,7 @@ def test_amazon_review_uses_unchanged_native_canvas_contract(key, size, target, 
     assert result["server_technical_checks_passed"] is valid
 
 
-def test_durable_binding_and_private_candidate_survive_restart(client):
+def durable_image_scope(client, gateway):
     from tests.test_api import WORKSPACE_ID, upload_asset
 
     source = upload_asset(client)
@@ -959,7 +963,6 @@ def test_durable_binding_and_private_candidate_survive_restart(client):
     assert response.status_code == 202, response.text
     job_id = response.json()["id"]
     sessions, storage = client.app.state.session_factory, client.app.state.storage
-    gateway = Gateway()
     with sessions() as session:
         job = session.get(JobRecord, job_id)
         job.status = "processing"
@@ -994,6 +997,79 @@ def test_durable_binding_and_private_candidate_survive_restart(client):
         job_item_id=item_id,
         attempt_id=attempt_id,
     )
+    return sessions, storage, call
+
+
+@pytest.mark.parametrize(
+    "review_mode,redraw_succeeds,expected_edits,expected_output",
+    [
+        ("minor", False, 1, "original.png"),
+        ("unavailable", False, 1, "original.png"),
+        ("major", True, 2, "redraw.png"),
+        ("major", False, 2, "original.png"),
+    ],
+)
+def test_fidelity_delivery_is_bounded_under_a_durable_lease(
+    client, review_mode, redraw_succeeds, expected_edits, expected_output,
+):
+    class RedrawGateway(Gateway):
+        async def plan(self, req):
+            result = await super().plan(req)
+            if req.planning_profile != REVIEW:
+                return result
+            if review_mode == "unavailable":
+                return replace(result, payload=None, error_code="UNAVAILABLE")
+            if review_mode == "minor":
+                verdict = review()
+                verdict["unresolved"] = ["Small changes due to softer lighting"]
+                return replace(result, payload=verdict)
+            return result
+
+        async def edit(self, req):
+            result = await super().edit(req)
+            if req.skip_fidelity_review and not redraw_succeeds:
+                return replace(
+                    result, outcome=ProviderOutcome.FAILED,
+                    artifact=None, error_code="IMAGE_ASYNC_TASK_FAILED",
+                )
+            return replace(
+                result,
+                artifact=replace(
+                    result.artifact,
+                    filename=(
+                        "redraw.png" if req.skip_fidelity_review else "original.png"
+                    ),
+                ),
+            )
+
+    gateway = RedrawGateway()
+    sessions, storage, call = durable_image_scope(client, gateway)
+    result = asyncio.run(FidelityGateway(gateway, sessions, storage).edit(call))
+    assert result.outcome == ProviderOutcome.SUCCEEDED
+    assert result.error_code is None
+    assert result.artifact.filename == expected_output
+    assert len(gateway.edits) == expected_edits
+    assert result.actual_cost_micros == (
+        10 * expected_edits + 2 * len(gateway.plans)
+    )
+    if expected_edits == 2:
+        first, redraw = gateway.edits
+        assert redraw.idempotency_key != first.idempotency_key
+        assert redraw.skip_fidelity_review and redraw.single_dispatch
+        assert all(
+            ":fidelity-redraw-v1" not in req.idempotency_key
+            for req in gateway.plans if req.planning_profile == REVIEW
+        )
+        restarted = FidelityGateway(gateway, sessions, storage)
+        restored = asyncio.run(restarted.edit(replace(call, reconcile_only=True)))
+        assert restored.artifact.filename == expected_output
+        assert gateway.edits[-1].reconcile_only
+        assert gateway.edits[-1].idempotency_key == redraw.idempotency_key
+
+
+def test_durable_binding_and_private_candidate_survive_restart(client):
+    gateway = Gateway()
+    sessions, storage, call = durable_image_scope(client, gateway)
     audited = FidelityGateway(gateway, sessions, storage)
     assert audited._frozen(call) is None
     value = {"preparation": preparation(), "prompt": "Frozen complete instruction"}
@@ -1516,10 +1592,7 @@ def test_final_comparison_uses_original_frozen_binding_not_the_projected_prompt(
     assert gateway.edits[0].prompt != original.prompt
 
 
-@pytest.mark.parametrize("retention_fails", [False, True])
-def test_comparison_failure_keeps_paid_original_and_cost_without_regeneration(
-    monkeypatch, retention_fails,
-):
+def test_comparison_failure_delivers_the_composed_image(monkeypatch):
     monkeypatch.setattr("app.source_pixels.extract_layers", pixel_extraction)
     gateway = PixelGateway()
 
@@ -1527,18 +1600,13 @@ def test_comparison_failure_keeps_paid_original_and_cost_without_regeneration(
         async def paired_source_evidence(self, call, candidate):
             raise ValueError("Corrupted source receipt")
 
-        async def _retain(self, call, artifact, **kwargs):
-            if retention_fails and not kwargs:
-                raise OSError("Storage unavailable")
-            return await super()._retain(call, artifact, **kwargs)
-
     guard = CorruptedEvidence(gateway, None, None)
     result = asyncio.run(guard.edit(request(gateway)))
-    assert result.error_code == "IMAGE_FIDELITY_EVIDENCE_FAILED"
-    assert result.artifact is None and result.retryable is False
+    assert result.outcome == ProviderOutcome.SUCCEEDED
+    assert result.artifact.sha256 != gateway.artifact.sha256
+    assert result.error_code is None and result.retryable is False
     assert len(gateway.edits) == 1 and len(gateway.plans) == 3
     assert result.actual_cost_micros == 16
-    assert ("fidelity_candidateNone" in guard.evidence) is not retention_fails
 
 
 def test_source_geometry_precedes_brief_without_freezing_or_dispatching_an_image(

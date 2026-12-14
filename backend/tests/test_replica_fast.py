@@ -177,12 +177,12 @@ def execute(client, gateway, job_id):
     return asyncio.run(coordinator.run(job_id))
 
 
-def test_complete_delivery_rotates_redraws_chooses_best_and_exports_in_order(client):
+def test_complete_delivery_rotates_delivers_the_redraw_and_exports_in_order(client):
     class DeliveryGateway(Gateway):
         def __init__(self):
             super().__init__(proposal(count=4))
             self.orders = defaultdict(list)
-            self.first_candidates = {}
+            self.candidates = defaultdict(list)
 
         def fast_replica_delivery_routes(self):
             return ("primary", "backup")
@@ -220,11 +220,15 @@ def test_complete_delivery_rotates_redraws_chooses_best_and_exports_in_order(cli
                     raw.artifact, payload=data, sha256=hashlib.sha256(data).hexdigest(),
                     width=size[0], height=size[1],
                 ))
-            if attempt == 1:
-                self.first_candidates[req.group_key] = raw.artifact.sha256
+            self.candidates[req.group_key].append(raw.artifact.sha256)
+            uncertain = req.group_key == "F001"
             return replace(raw, raw_usage={"metrics": {"image_fidelity": {
-                "accepted": not major, "similarity": 70 if attempt == 1 else 60,
-                "failed_checks": ["protected_attributes"] if major else [],
+                "accepted": not (major or uncertain),
+                "similarity": 70 if attempt == 1 else 60,
+                "failed_checks": (
+                    ["protected_attributes"] if major
+                    else ["review_unavailable"] if uncertain else []
+                ),
             }}})
 
     gateway = DeliveryGateway()
@@ -252,9 +256,14 @@ def test_complete_delivery_rotates_redraws_chooses_best_and_exports_in_order(cli
         key=lambda asset: asset["ordinal"],
     )
     assert [a["validation"]["delivery_status"] for a in assets] == [
-        "delivered", "delivered", "fidelity_warning", "original_fallback",
+        "delivered", "delivered", "delivered", "original_fallback",
     ]
-    assert assets[2]["validation"]["sha256"] == gateway.first_candidates["F003"]
+    assert assets[2]["validation"]["sha256"] == gateway.candidates["F003"][1]
+    assert assets[2]["validation"]["sha256"] != gateway.candidates["F003"][0]
+    assert [order.skip_fidelity_review for order in gateway.orders["F003"]] == [
+        False, True,
+    ]
+    assert job["items"][2]["error_code"] is None
     original = next(
         s for s in gateway.orders["F004"][0].sources
         if s.source_role == "product_reference"
